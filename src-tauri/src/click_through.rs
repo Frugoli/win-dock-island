@@ -21,6 +21,24 @@ struct CursorPayload {
 
 const TICK: Duration = Duration::from_millis(16);
 const IDLE_TICK: Duration = Duration::from_millis(50);
+const FAR_TICK: Duration = Duration::from_millis(80);
+const NEAR_MARGIN_DIP: i32 = 160;
+
+#[cfg(windows)]
+fn cursor_poll_delay(rx: i32, ry: i32, width: i32, height: i32, dpi: u32) -> Duration {
+    let margin = if dpi == 0 {
+        NEAR_MARGIN_DIP
+    } else {
+        ((NEAR_MARGIN_DIP as i64 * dpi as i64) / 96) as i32
+    };
+    let near_x = rx >= -margin && rx < width + margin;
+    let near_y = ry >= -margin && ry < height + margin;
+    if near_x && near_y {
+        TICK
+    } else {
+        FAR_TICK
+    }
+}
 
 #[cfg(windows)]
 pub fn start_cursor_feed<R: Runtime>(app: AppHandle<R>, hwnd: isize, ignoring: Arc<AtomicBool>) {
@@ -53,20 +71,23 @@ pub fn start_cursor_feed<R: Runtime>(app: AppHandle<R>, hwnd: isize, ignoring: A
             }
             let (rx, ry) = (pt.x - origin.x, pt.y - origin.y);
             let inside = rx >= 0 && ry >= 0 && rx < rc.right && ry < rc.bottom;
+            let dpi = unsafe { GetDpiForWindow(hwnd) };
             if inside {
                 if last != Some((pt.x, pt.y)) {
-                    let dpi = unsafe { GetDpiForWindow(hwnd) };
                     let sf = if dpi == 0 { 1.0 } else { dpi as f64 / 96.0 };
                     let _ = app.emit_to("main", "island:cursor", CursorPayload { x: rx as f64 / sf, y: ry as f64 / sf, inside: true });
                     last = Some((pt.x, pt.y));
                 }
                 was_inside = true;
-            } else if was_inside {
-                let _ = app.emit_to("main", "island:cursor", CursorPayload { x: 0.0, y: 0.0, inside: false });
-                was_inside = false;
-                last = None;
+                std::thread::sleep(TICK);
+            } else {
+                if was_inside {
+                    let _ = app.emit_to("main", "island:cursor", CursorPayload { x: 0.0, y: 0.0, inside: false });
+                    was_inside = false;
+                    last = None;
+                }
+                std::thread::sleep(cursor_poll_delay(rx, ry, rc.right, rc.bottom, dpi));
             }
-            std::thread::sleep(TICK);
         }
     });
 }

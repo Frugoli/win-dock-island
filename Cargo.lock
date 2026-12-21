@@ -1186,6 +1186,7 @@ dependencies = [
  "naga",
  "pollster",
  "thiserror 2.0.21",
+ "tracing",
  "wgpu",
  "windows 0.62.2",
 ]
@@ -5770,6 +5771,8 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-single-instance",
  "tracing",
+ "webview2-com",
+ "windows-core 0.62.2",
  "windows-sys 0.59.0",
 ]
 

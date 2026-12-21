@@ -4,6 +4,8 @@ import { AccountSnapshot, RunningTask } from '../../types/telemetry';
 import { formatRelativeActivity, shortWaitingLabel } from '../../utils/formatters';
 import { accountColor } from '../../utils/accounts';
 import { ProductIcon } from '../ProductIcon';
+import { Equalizer } from '../Equalizer';
+import { useSteppedOpacity } from '../../hooks/useSteppedTicker';
 import { Card } from './Card';
 
 interface NowCardProps {
@@ -11,6 +13,7 @@ interface NowCardProps {
   tasks: RunningTask[];
   lastActivityAt?: Record<string, string>;
   nowMs: number;
+  active?: boolean;
 }
 
 const ownedBy = (account: AccountSnapshot) => (t: RunningTask) => (t.accountId ?? t.provider) === account.id;
@@ -36,8 +39,10 @@ function stateKey(accounts: AccountSnapshot[], tasks: RunningTask[]): string {
     .join('|');
 }
 
-export const NowCard: React.FC<NowCardProps> = React.memo(({ accounts, tasks, lastActivityAt, nowMs }) => {
+export const NowCard: React.FC<NowCardProps> = React.memo(({ accounts, tasks, lastActivityAt, nowMs, active = true }) => {
   const rows = accounts.map((account) => ({ account, ...accountState(tasks, account) }));
+  const hasWaiting = rows.some((r) => r.waiting != null);
+  const waitOpacity = useSteppedOpacity(active && hasWaiting, 4);
 
   const summary =
     rows.length === 0
@@ -76,20 +81,16 @@ export const NowCard: React.FC<NowCardProps> = React.memo(({ accounts, tasks, la
                   className="inline-flex items-center gap-1 min-w-0 text-[11px] text-amber-300 font-medium"
                   title={waiting.project ? `${waiting.title} · ${waiting.project}` : waiting.title}
                 >
-                  <WaitIcon className="w-3 h-3 shrink-0 animate-pulse" strokeWidth={2.4} />
+                  <WaitIcon
+                    className="w-3 h-3 shrink-0"
+                    style={{ opacity: waitOpacity }}
+                    strokeWidth={2.4}
+                  />
                   <span className="truncate">{shortWaitingLabel(waiting.title)}</span>
                 </span>
               ) : isRunning ? (
                 <span className="inline-flex items-center gap-1.5 text-[11px] text-zinc-200 font-medium shrink-0">
-                  <span className="flex items-end gap-[2px] h-2.5" aria-hidden="true">
-                    {['animate-eq-1', 'animate-eq-2', 'animate-eq-3'].map((anim) => (
-                      <span
-                        key={anim}
-                        className={`w-[2px] h-full rounded-full ${anim}`}
-                        style={{ backgroundColor: color }}
-                      />
-                    ))}
-                  </span>
+                  <Equalizer color={color} active={active} />
                   rodando
                 </span>
               ) : (
@@ -102,6 +103,7 @@ export const NowCard: React.FC<NowCardProps> = React.memo(({ accounts, tasks, la
     </Card>
   );
 }, (prev, next) => {
+  if ((prev.active ?? true) !== (next.active ?? true)) return false;
   if (Math.floor(prev.nowMs / 10_000) !== Math.floor(next.nowMs / 10_000)) return false;
   for (const a of next.accounts) {
     if (prev.lastActivityAt?.[a.id] !== next.lastActivityAt?.[a.id]) return false;

@@ -44,6 +44,7 @@ interface ExpandedPanelProps {
   height?: number;
   maxBodyHeight?: number;
   compactLayout?: boolean;
+  isVisible?: boolean;
   onRefresh: () => void;
   onCollapse: () => void;
   onUpdateSettings: (partial: Partial<IslandSettings>) => Promise<void>;
@@ -64,6 +65,7 @@ export const ExpandedPanel: React.FC<ExpandedPanelProps> = React.memo(({
   height,
   maxBodyHeight = 362,
   compactLayout = false,
+  isVisible = true,
   onRefresh,
   onCollapse,
   onUpdateSettings,
@@ -260,6 +262,7 @@ export const ExpandedPanel: React.FC<ExpandedPanelProps> = React.memo(({
                       tasks={snapshot.tasks}
                       lastActivityAt={snapshot.lastActivityAt}
                       nowMs={nowMs}
+                      active={isVisible && view === 'overview'}
                     />
                   </div>
                   <div

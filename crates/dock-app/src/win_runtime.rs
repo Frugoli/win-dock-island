@@ -44,6 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const EMERGENCY_RESTORE_HOTKEY_ID: i32 = 1;
 const OS_POLL_TIMER_ID: usize = 1;
 const ANIM_TIMER_ID: usize = 2;
+const CLOCK_TIMER_ID: usize = 3;
 const WM_APP_DEFERRED: u32 = WM_APP + 1;
 /// Posted by a second `dock-win11` launch: open "Ajustes do Dock" in the running instance.
 const WM_APP_OPEN_SETTINGS: u32 = WM_APP + 2;
@@ -129,6 +130,7 @@ struct WinRuntimeState {
     needs_render: bool,
     was_animating: bool,
     tracking_mouse: bool,
+    shell_hook_active: bool,
     settings_host: Option<SettingsHost>,
 }
 
@@ -337,16 +339,18 @@ pub fn run(mut controller: DockController, open_settings_immediately: bool) -> R
             HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0),
             VK_R.0 as u32,
         );
-        let _ = SetTimer(Some(hwnd), OS_POLL_TIMER_ID, 1000, None);
-
         // Instant window created/destroyed/activated/flash notifications (no 300ms polling lag).
         let shell_msg = RegisterWindowMessageW(w!("SHELLHOOK"));
-        if shell_msg != 0 && RegisterShellHookWindow(hwnd).as_bool() {
+        let shell_hook_active = shell_msg != 0 && RegisterShellHookWindow(hwnd).as_bool();
+        if shell_hook_active {
             SHELLHOOK_MSG.with(|m| m.set(shell_msg));
+            let _ = SetTimer(Some(hwnd), OS_POLL_TIMER_ID, 5_000, None);
         } else {
             tracing::warn!("RegisterShellHookWindow failed; falling back to faster polling");
             let _ = SetTimer(Some(hwnd), OS_POLL_TIMER_ID, 300, None);
         }
+        let next_min_ms = DockController::ms_until_next_minute(chrono::Local::now());
+        let _ = SetTimer(Some(hwnd), CLOCK_TIMER_ID, next_min_ms, None);
 
         let dpi_scale = controller.os.screen_metrics().dpi_scale.max(1.0);
         controller.atlas.set_text_scale(dpi_scale);
@@ -385,6 +389,7 @@ pub fn run(mut controller: DockController, open_settings_immediately: bool) -> R
                 needs_render: true,
                 was_animating: false,
                 tracking_mouse: false,
+                shell_hook_active,
                 settings_host: None,
             });
         });
@@ -409,14 +414,19 @@ pub fn run(mut controller: DockController, open_settings_immediately: bool) -> R
             let mut still_animating = false;
             let mut auto_hide_enabled = false;
             let mut fast_poll = false;
+            let mut medium_poll = false;
             let mut revealed_now = false;
             let mut has_pending_policy = false;
             let mut focus = FocusRequest::None;
 
             with_rt(|rt| {
                 // Host request (Dynamic Island in the top strip): deferred, flushed below.
+                let prev_top_bar = rt.controller.top_bar_requested();
                 rt.controller
                     .set_top_bar_requested(TOP_BAR_REQUESTED.load(Ordering::SeqCst));
+                if rt.controller.top_bar_requested() != prev_top_bar {
+                    rt.needs_render = true;
+                }
                 let was_revealed = rt.controller.state.auto_hide.revealed;
                 auto_hide_enabled = rt.controller.state.config.auto_hide;
 
@@ -440,18 +450,27 @@ pub fn run(mut controller: DockController, open_settings_immediately: bool) -> R
                 let dt = now.duration_since(rt.last_frame).as_secs_f32().min(0.05);
                 rt.last_frame = now;
 
-                let animating = rt.controller.tick_and_build_scene(dt);
+                let run_tick = rt.was_animating
+                    || rt.needs_render
+                    || rt.controller.has_pending_tick_work();
+                let animating = if run_tick {
+                    rt.controller.tick_and_build_scene(dt)
+                } else {
+                    false
+                };
                 revealed_now = !was_revealed && rt.controller.state.auto_hide.revealed;
                 for (thumb_hwnd, img) in rt.controller.pending_thumbnail_uploads.drain(..) {
                     rt.renderer
                         .upload_thumbnail(thumb_hwnd, img.width, img.height, &img.pixels);
                     rt.needs_render = true;
                 }
-                let evicted = rt
-                    .renderer
-                    .prune_thumbnails(&rt.controller.active_window_hwnds);
-                for evicted_hwnd in evicted {
-                    rt.controller.cached_thumbnail_hwnds.remove(&evicted_hwnd);
+                if run_tick {
+                    let evicted = rt
+                        .renderer
+                        .prune_thumbnails(&rt.controller.active_window_hwnds);
+                    for evicted_hwnd in evicted {
+                        rt.controller.cached_thumbnail_hwnds.remove(&evicted_hwnd);
+                    }
                 }
                 if animating || rt.was_animating || rt.needs_render {
                     if let Some(ref scene) = rt.controller.last_scene
@@ -470,6 +489,7 @@ pub fn run(mut controller: DockController, open_settings_immediately: bool) -> R
                 still_animating = animating;
                 auto_hide_enabled = rt.controller.state.config.auto_hide;
                 fast_poll = auto_hide_enabled || rt.controller.state.preview_item_id.is_some();
+                medium_poll = rt.settings_host.is_some() || rt.controller.has_pending_tick_work();
                 should_quit = rt.controller.quit_requested;
                 has_pending_policy = rt.controller.has_pending_os_policy();
             });
@@ -504,7 +524,13 @@ pub fn run(mut controller: DockController, open_settings_immediately: bool) -> R
                 let _ = MsgWaitForMultipleObjectsEx(None, 8, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             } else {
                 let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
-                let idle_ms = if fast_poll { 40 } else { 300 };
+                let idle_ms = if fast_poll {
+                    40
+                } else if medium_poll {
+                    100
+                } else {
+                    5_000
+                };
                 let _ = MsgWaitForMultipleObjectsEx(None, idle_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             }
         }
@@ -515,10 +541,11 @@ fn handle_display_change() -> bool {
     let phys_w = unsafe { GetSystemMetrics(SM_CXSCREEN).max(640) as u32 };
     let phys_h = unsafe { GetSystemMetrics(SM_CYSCREEN).max(480) as u32 };
     with_rt(|rt| {
-        rt.controller.poll_os_state();
+        let _ = rt.controller.poll_os_state();
         rt.dpi_scale = rt.controller.os.screen_metrics().dpi_scale.max(1.0);
         rt.controller.atlas.set_text_scale(rt.dpi_scale);
         let _ = rt.renderer.resize(phys_w, phys_h);
+        rt.renderer.invalidate_frame();
         rt.needs_render = true;
         rt.controller.apply_os_policies();
     })
@@ -561,6 +588,7 @@ unsafe fn cleanup_and_exit(hwnd: HWND) {
         let _ = DeregisterShellHookWindow(hwnd);
         let _ = KillTimer(Some(hwnd), OS_POLL_TIMER_ID);
         let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
+        let _ = KillTimer(Some(hwnd), CLOCK_TIMER_ID);
     }
     // Zoomed windows maximized again while the Dock's work area is still there: Windows then
     // fits them to the restored one.
@@ -809,8 +837,22 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         WM_TIMER => {
             if wparam.0 == OS_POLL_TIMER_ID {
                 with_rt(|rt| {
-                    rt.controller.poll_os_state();
-                    rt.needs_render = true;
+                    if rt
+                        .controller
+                        .poll_os_state_scheduled(Instant::now(), !rt.shell_hook_active)
+                    {
+                        rt.needs_render = true;
+                    }
+                });
+            } else if wparam.0 == CLOCK_TIMER_ID {
+                let next_min_ms = DockController::ms_until_next_minute(chrono::Local::now());
+                unsafe {
+                    let _ = SetTimer(Some(hwnd), CLOCK_TIMER_ID, next_min_ms, None);
+                }
+                with_rt(|rt| {
+                    if rt.controller.state.config.show_status_pill {
+                        rt.needs_render = true;
+                    }
                 });
             }
             LRESULT(0)

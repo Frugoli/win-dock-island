@@ -1,12 +1,14 @@
 import React from 'react';
 import { AlertTriangle, Bell, Check, ShieldQuestion, X } from 'lucide-react';
 import { PeekEvent } from '../hooks/usePeek';
+import { PulseDot } from './Equalizer';
 
 interface PeekBannerProps {
   peek: PeekEvent;
   /** `side`: 320x64 card at the screen edge. `top`: Dynamic Island live-activity pill. */
   layout: 'side' | 'top';
   width: number;
+  active?: boolean;
   onExpand: () => void;
 }
 
@@ -30,7 +32,7 @@ function peekIcon(peek: PeekEvent) {
  * Transient notification shown in place of the collapsed handle/pill. The title says what happened
  * without the account name; the account appears once, in its color, on the second line.
  */
-export const PeekBanner: React.FC<PeekBannerProps> = React.memo(({ peek, layout, width, onExpand }) => {
+export const PeekBanner: React.FC<PeekBannerProps> = React.memo(({ peek, layout, width, active = true, onExpand }) => {
   const { Icon, tone } = peekIcon(peek);
   const isTop = layout === 'top';
 
@@ -74,12 +76,15 @@ export const PeekBanner: React.FC<PeekBannerProps> = React.memo(({ peek, layout,
           style={peek.severity === 'info' ? { backgroundColor: peek.color } : undefined}
         />
       )}
-      {isTop && (
-        <span
-          className={`w-2 h-2 rounded-full shrink-0 ${peek.kind === 'notification' ? 'animate-pulse' : ''}`}
-          style={{ backgroundColor: peek.color }}
-        />
-      )}
+      {isTop &&
+        (peek.kind === 'notification' ? (
+          <PulseDot className="w-2 h-2 rounded-full shrink-0" color={peek.color} active={active} />
+        ) : (
+          <span
+            className="w-2 h-2 rounded-full shrink-0"
+            style={{ backgroundColor: peek.color }}
+          />
+        ))}
     </button>
   );
 });

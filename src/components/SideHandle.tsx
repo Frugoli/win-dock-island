@@ -3,11 +3,13 @@ import { AccountSnapshot, RunningTask, TelemetrySnapshot } from '../types/teleme
 import { PeekEvent } from '../hooks/usePeek';
 import { accountColor, accountMaxPercent, pillAccounts, taskAccountLabel } from '../utils/accounts';
 import { PeekBanner } from './PeekBanner';
+import { PulseDot } from './Equalizer';
 
 interface SideHandleProps {
   snapshot: TelemetrySnapshot | null;
   peek: PeekEvent | null;
   isHovered?: boolean;
+  active?: boolean;
   onExpand: () => void;
 }
 
@@ -44,6 +46,7 @@ export const SideHandle: React.FC<SideHandleProps> = React.memo(({
   snapshot,
   peek,
   isHovered = false,
+  active = true,
   onExpand,
 }) => {
   const runningTasks = (snapshot?.tasks ?? []).filter((t) => t.status === 'running');
@@ -52,7 +55,7 @@ export const SideHandle: React.FC<SideHandleProps> = React.memo(({
   const shown = pillAccounts(snapshot);
 
   if (peek) {
-    return <PeekBanner peek={peek} layout="side" width={320} onExpand={onExpand} />;
+    return <PeekBanner peek={peek} layout="side" width={320} active={active} onExpand={onExpand} />;
   }
 
   const ariaLabel = buildHandleAriaLabel(snapshot, shown, runningTasks.length, waitingTask);
@@ -95,9 +98,9 @@ export const SideHandle: React.FC<SideHandleProps> = React.memo(({
     >
       <div className="relative flex flex-col items-center">
         {waitingTask && (
-          <span
-            className="absolute -top-[14px] w-2 h-2 rounded-full bg-amber-400 animate-pulse"
-            aria-hidden="true"
+          <PulseDot
+            className="absolute -top-[14px] w-2 h-2 rounded-full bg-amber-400"
+            active={active}
           />
         )}
         {/* One vertical bar per account shown on the pill */}

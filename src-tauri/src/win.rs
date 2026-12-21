@@ -110,3 +110,33 @@ pub fn hide<R: Runtime>(win: &WebviewWindow<R>) {
         let _ = win.hide();
     }
 }
+
+/// Hints WebView2 to release idle memory while the island is collapsed (`Low`) and restore full
+/// responsiveness immediately when the user interacts with it (`Normal`).
+pub fn set_memory_usage_low<R: Runtime>(win: &WebviewWindow<R>, low: bool) {
+    #[cfg(windows)]
+    {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        };
+        use windows_core::Interface;
+
+        let level = if low {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+        } else {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+        };
+        let _ = win.with_webview(move |wv| unsafe {
+            if let Ok(core) = wv.controller().CoreWebView2() {
+                if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+                    let _ = core19.SetMemoryUsageTargetLevel(level);
+                }
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (win, low);
+    }
+}

@@ -328,6 +328,236 @@ pub struct DockScene {
     pub modal_backdrop: bool,
 }
 
+/// Visual signature of a presented Dock frame, used to skip redundant GPU renders and readbacks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrameSignature {
+    pub pill_uniform: GlassPillUniform,
+    pub sprites: Vec<SpriteInstance>,
+    pub thumbnail_sprites: Vec<(u64, SpriteInstance)>,
+    pub modal_backdrop: bool,
+}
+
+impl FrameSignature {
+    pub fn from_scene(scene: &DockScene) -> Self {
+        Self {
+            pill_uniform: scene.pill_uniform,
+            sprites: scene.sprites.clone(),
+            thumbnail_sprites: scene.thumbnail_sprites.clone(),
+            modal_backdrop: scene.modal_backdrop,
+        }
+    }
+}
+
+/// Returns `true` when `scene` would produce an identical GPU frame to `prev`, allowing the
+/// renderer to skip encoding, readback, DIB copy, and `UpdateLayeredWindow`.
+pub fn frame_unchanged(
+    prev: Option<&FrameSignature>,
+    scene: &DockScene,
+    atlas_dirty: bool,
+    thumbs_dirty: bool,
+) -> bool {
+    if atlas_dirty || thumbs_dirty {
+        return false;
+    }
+    let Some(prev) = prev else {
+        return false;
+    };
+    prev.modal_backdrop == scene.modal_backdrop
+        && prev.pill_uniform == scene.pill_uniform
+        && prev.sprites == scene.sprites
+        && prev.thumbnail_sprites == scene.thumbnail_sprites
+}
+
+/// Physical-pixel bounding rectangle of the region that changed between two Dock frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirtyRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl DirtyRect {
+    pub fn full(width: u32, height: u32) -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }
+    }
+
+    pub fn is_full(&self, width: u32, height: u32) -> bool {
+        self.x == 0 && self.y == 0 && self.width == width && self.height == height
+    }
+
+    pub fn union(&self, other: &Self) -> Self {
+        let min_x = self.x.min(other.x);
+        let min_y = self.y.min(other.y);
+        let max_x = self.x.saturating_add(self.width).max(other.x.saturating_add(other.width));
+        let max_y = self.y.saturating_add(self.height).max(other.y.saturating_add(other.height));
+        Self {
+            x: min_x,
+            y: min_y,
+            width: max_x.saturating_sub(min_x),
+            height: max_y.saturating_sub(min_y),
+        }
+    }
+
+    fn from_logical_bounds(
+        min_x: f32,
+        min_y: f32,
+        max_x: f32,
+        max_y: f32,
+        scale_x: f32,
+        scale_y: f32,
+        phys_w: u32,
+        phys_h: u32,
+    ) -> Option<Self> {
+        if phys_w == 0 || phys_h == 0 || max_x <= min_x || max_y <= min_y {
+            return None;
+        }
+        let x0 = (min_x * scale_x).floor().clamp(0.0, phys_w as f32) as u32;
+        let y0 = (min_y * scale_y).floor().clamp(0.0, phys_h as f32) as u32;
+        let x1 = (max_x * scale_x).ceil().clamp(0.0, phys_w as f32) as u32;
+        let y1 = (max_y * scale_y).ceil().clamp(0.0, phys_h as f32) as u32;
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        Some(Self {
+            x: x0,
+            y: y0,
+            width: x1 - x0,
+            height: y1 - y0,
+        })
+    }
+}
+
+fn union_opt(acc: &mut Option<DirtyRect>, next: Option<DirtyRect>) {
+    if let Some(r) = next {
+        *acc = Some(match *acc {
+            Some(cur) => cur.union(&r),
+            None => r,
+        });
+    }
+}
+
+/// Physical-pixel bounds of the glass pill including its SDF ambient drop shadow (`GLASS_PILL_WGSL`).
+fn pill_dirty_rect(
+    pill: &GlassPillUniform,
+    scale_x: f32,
+    scale_y: f32,
+    phys_w: u32,
+    phys_h: u32,
+) -> Option<DirtyRect> {
+    let [x, y, w, h] = pill.pill_rect;
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    // GLASS_PILL_WGSL shadow reaches 19 px left/right/top and 24 px bottom in logical px.
+    DirtyRect::from_logical_bounds(
+        x - 24.0,
+        y - 24.0,
+        x + w + 24.0,
+        y + h + 32.0,
+        scale_x,
+        scale_y,
+        phys_w,
+        phys_h,
+    )
+}
+
+fn sprite_dirty_rect(
+    sprite: &SpriteInstance,
+    scale_x: f32,
+    scale_y: f32,
+    phys_w: u32,
+    phys_h: u32,
+) -> Option<DirtyRect> {
+    let [x, y, w, h] = sprite.rect;
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    DirtyRect::from_logical_bounds(
+        x - 2.0,
+        y - 2.0,
+        x + w + 2.0,
+        y + h + 2.0,
+        scale_x,
+        scale_y,
+        phys_w,
+        phys_h,
+    )
+}
+
+/// Computes the physical-pixel dirty rectangle covering everything that changed between `prev`
+/// and `scene` (so readback, DIB copy, and `UpdateLayeredWindowIndirect` touch only the changed
+/// area instead of the entire 3440×1440 monitor). Falls back to full-screen on the first frame,
+/// screen-size change, atlas rebuild, or modal backdrop transition.
+pub fn compute_dirty_rect(
+    prev: Option<&FrameSignature>,
+    scene: &DockScene,
+    atlas_dirty: bool,
+    thumbs_dirty: bool,
+    phys_w: u32,
+    phys_h: u32,
+) -> DirtyRect {
+    let full = DirtyRect::full(phys_w, phys_h);
+    if phys_w == 0 || phys_h == 0 || scene.modal_backdrop || atlas_dirty {
+        return full;
+    }
+    let Some(prev) = prev else {
+        return full;
+    };
+    if prev.modal_backdrop || prev.pill_uniform.screen_size != scene.pill_uniform.screen_size {
+        return full;
+    }
+
+    let scale_x = phys_w as f32 / scene.pill_uniform.screen_size[0].max(1.0);
+    let scale_y = phys_h as f32 / scene.pill_uniform.screen_size[1].max(1.0);
+    let mut acc: Option<DirtyRect> = None;
+
+    if prev.pill_uniform != scene.pill_uniform {
+        union_opt(&mut acc, pill_dirty_rect(&prev.pill_uniform, scale_x, scale_y, phys_w, phys_h));
+        union_opt(&mut acc, pill_dirty_rect(&scene.pill_uniform, scale_x, scale_y, phys_w, phys_h));
+    }
+
+    // Symmetric diff of sprites so untouched regions (e.g. top-right status icons while hovering
+    // the bottom Dock, or the Dock when the top-right clock minute flips) are excluded.
+    for s in &scene.sprites {
+        if !prev.sprites.contains(s) {
+            union_opt(&mut acc, sprite_dirty_rect(s, scale_x, scale_y, phys_w, phys_h));
+        }
+    }
+    for s in &prev.sprites {
+        if !scene.sprites.contains(s) {
+            union_opt(&mut acc, sprite_dirty_rect(s, scale_x, scale_y, phys_w, phys_h));
+        }
+    }
+
+    if thumbs_dirty {
+        for &(_, s) in &scene.thumbnail_sprites {
+            union_opt(&mut acc, sprite_dirty_rect(&s, scale_x, scale_y, phys_w, phys_h));
+        }
+        for &(_, s) in &prev.thumbnail_sprites {
+            union_opt(&mut acc, sprite_dirty_rect(&s, scale_x, scale_y, phys_w, phys_h));
+        }
+    } else {
+        for item in &scene.thumbnail_sprites {
+            if !prev.thumbnail_sprites.contains(item) {
+                union_opt(&mut acc, sprite_dirty_rect(&item.1, scale_x, scale_y, phys_w, phys_h));
+            }
+        }
+        for item in &prev.thumbnail_sprites {
+            if !scene.thumbnail_sprites.contains(item) {
+                union_opt(&mut acc, sprite_dirty_rect(&item.1, scale_x, scale_y, phys_w, phys_h));
+            }
+        }
+    }
+
+    acc.unwrap_or(full)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextAlign {
     Left,
@@ -1508,6 +1738,40 @@ pub fn copy_padded_bgra_rows(
     }
 }
 
+/// Copies a 256-byte padded sub-rectangle read back from the GPU into its exact position inside
+/// a full-screen tightly packed BGRA DIB buffer, leaving pixels outside `dirty` untouched.
+pub fn copy_padded_bgra_subrect(
+    src_padded: &[u8],
+    dst_full: &mut [u8],
+    full_width: u32,
+    full_height: u32,
+    dirty: DirtyRect,
+    src_padded_bytes_per_row: u32,
+) {
+    if dirty.width == 0
+        || dirty.height == 0
+        || dirty.x >= full_width
+        || dirty.y >= full_height
+    {
+        return;
+    }
+    let copy_w = dirty.width.min(full_width - dirty.x) as usize;
+    let copy_h = dirty.height.min(full_height - dirty.y) as usize;
+    let row_bytes = copy_w * 4;
+    let src_stride = src_padded_bytes_per_row as usize;
+    let dst_stride = (full_width as usize) * 4;
+    let dst_x_bytes = (dirty.x as usize) * 4;
+
+    for row in 0..copy_h {
+        let src_start = row * src_stride;
+        let dst_start = (dirty.y as usize + row) * dst_stride + dst_x_bytes;
+        if src_start + row_bytes <= src_padded.len() && dst_start + row_bytes <= dst_full.len() {
+            dst_full[dst_start..dst_start + row_bytes]
+                .copy_from_slice(&src_padded[src_start..src_start + row_bytes]);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1922,6 +2186,150 @@ mod tests {
             assert!((left_margin - right_margin).abs() < 1e-3);
             assert!((top_margin - bottom_margin).abs() < 1e-3);
             assert!((left_margin - top_margin).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn frame_unchanged_skips_identical_frames_and_detects_visual_diffs() {
+        let state = DockState::new(DockConfig::default(), 1920.0, 1080.0);
+        let layout = state.compute_layout();
+        let mut atlas = TextureAtlas::new(512, 512);
+        let mut status_content = sample_status_content();
+        let status = StatusBarScene::build(1920.0, 8.0, status_content.clone(), &atlas, None);
+        let scene = build_dock_scene(&state, &layout, &mut atlas, Some(&status));
+        let sig = FrameSignature::from_scene(&scene);
+
+        // No previous frame -> must draw.
+        assert!(!frame_unchanged(None, &scene, false, false));
+        // Identical scene with clean atlas and thumbnails -> skip.
+        assert!(frame_unchanged(Some(&sig), &scene, false, false));
+        // Dirty atlas or dirty thumbnails -> must draw.
+        assert!(!frame_unchanged(Some(&sig), &scene, true, false));
+        assert!(!frame_unchanged(Some(&sig), &scene, false, true));
+
+        // Sprite moved by 1 px -> must draw.
+        let mut moved = scene.clone();
+        moved.sprites[0].rect[0] += 1.0;
+        assert!(!frame_unchanged(Some(&sig), &moved, false, false));
+
+        // Pill uniform changed -> must draw.
+        let mut pill_changed = scene.clone();
+        pill_changed.pill_uniform.corner_radius += 1.0;
+        assert!(!frame_unchanged(Some(&sig), &pill_changed, false, false));
+
+        // Clock text flipped to the next minute -> sprite UV/rect changes -> must draw.
+        atlas.mark_uploaded();
+        status_content.clock_text = "Dom 20 dez 15:46".into();
+        let next_status = StatusBarScene::build(1920.0, 8.0, status_content, &atlas, None);
+        let next_scene = build_dock_scene(&state, &layout, &mut atlas, Some(&next_status));
+        assert!(!frame_unchanged(Some(&sig), &next_scene, false, false));
+
+        // New thumbnail sprite -> must draw.
+        let mut with_thumb = scene.clone();
+        with_thumb.thumbnail_sprites.push((
+            77,
+            SpriteInstance {
+                rect: [10.0, 10.0, 160.0, 90.0],
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                color: [1.0; 4],
+                params: [8.0, 0.0, 0.0, 0.0],
+            },
+        ));
+        assert!(!frame_unchanged(Some(&sig), &with_thumb, false, false));
+    }
+
+    #[test]
+    fn dirty_rect_isolates_dock_magnification_and_clock_updates() {
+        let mut state = DockState::new(DockConfig::default(), 3440.0, 1440.0);
+        let mut atlas = TextureAtlas::new(1024, 1024);
+        let status_content = sample_status_content();
+
+        // Prime both frames' text into the atlas so atlas_dirty is false during comparison.
+        let status_a = StatusBarScene::build(3440.0, 8.0, status_content.clone(), &atlas, None);
+        let layout_idle = state.compute_layout();
+        let scene_idle = build_dock_scene(&state, &layout_idle, &mut atlas, Some(&status_a));
+
+        // Pre-warm the next clock minute label too.
+        let mut status_next_content = status_content.clone();
+        status_next_content.clock_text = "Dom 20 dez 15:46".into();
+        let status_b = StatusBarScene::build(3440.0, 8.0, status_next_content, &atlas, None);
+        let _ = build_dock_scene(&state, &layout_idle, &mut atlas, Some(&status_b));
+        atlas.mark_uploaded();
+
+        let sig_idle = FrameSignature::from_scene(&scene_idle);
+
+        // First frame (prev = None) uses full screen.
+        let first = compute_dirty_rect(None, &scene_idle, false, false, 3440, 1440);
+        assert!(first.is_full(3440, 1440));
+
+        // Magnify a bottom Dock icon: dirty rect stays strictly near the bottom, excluding top bar!
+        let center = (
+            layout_idle.items[0].icon_rect.center_x(),
+            layout_idle.items[0].icon_rect.center_y(),
+        );
+        state.cursor_pos = Some(center);
+        state.tick(0.016);
+        let layout_mag = state.compute_layout();
+        let scene_mag = build_dock_scene(&state, &layout_mag, &mut atlas, Some(&status_a));
+        atlas.mark_uploaded();
+
+        let dirty_mag = compute_dirty_rect(Some(&sig_idle), &scene_mag, false, false, 3440, 1440);
+        assert!(!dirty_mag.is_full(3440, 1440));
+        assert!(dirty_mag.y > 1000, "dirty rect must stay near the bottom dock, got {dirty_mag:?}");
+        let area_ratio = (dirty_mag.width as f64 * dirty_mag.height as f64) / (3440.0 * 1440.0);
+        assert!(area_ratio < 0.12, "expected <12% of screen area, got {:.2}%", area_ratio * 100.0);
+
+        // Clock flips minute while Dock is idle: dirty rect stays strictly at the top-right!
+        let scene_clock = build_dock_scene(&state, &layout_idle, &mut atlas, Some(&status_b));
+        let mut idle_state = DockState::new(DockConfig::default(), 3440.0, 1440.0);
+        idle_state.cursor_pos = None;
+        let scene_clock_idle = build_dock_scene(&idle_state, &layout_idle, &mut atlas, Some(&status_b));
+        let _ = scene_clock;
+        let dirty_clock = compute_dirty_rect(Some(&sig_idle), &scene_clock_idle, false, false, 3440, 1440);
+        assert!(!dirty_clock.is_full(3440, 1440));
+        assert!(dirty_clock.y < 100 && dirty_clock.x > 2500, "expected top-right dirty rect, got {dirty_clock:?}");
+
+        // Modal backdrop falls back to full screen.
+        let mut modal_scene = scene_idle.clone();
+        modal_scene.modal_backdrop = true;
+        assert!(compute_dirty_rect(Some(&sig_idle), &modal_scene, false, false, 3440, 1440).is_full(3440, 1440));
+    }
+
+    #[test]
+    fn copy_padded_bgra_subrect_updates_only_dirty_region() {
+        let full_w = 10u32;
+        let full_h = 8u32;
+        let mut dst = vec![0xAAu8; (full_w * full_h * 4) as usize];
+        let dirty = DirtyRect { x: 3, y: 2, width: 4, height: 3 };
+        let stride = aligned_bytes_per_row(dirty.width);
+        let mut src = vec![0u8; (stride * dirty.height) as usize];
+
+        for row in 0..dirty.height {
+            for col in 0..dirty.width {
+                let off = (row * stride + col * 4) as usize;
+                src[off] = (row * 10 + col) as u8;
+                src[off + 1] = 0x11;
+                src[off + 2] = 0x22;
+                src[off + 3] = 0xFF;
+            }
+        }
+
+        copy_padded_bgra_subrect(&src, &mut dst, full_w, full_h, dirty, stride);
+
+        for y in 0..full_h {
+            for x in 0..full_w {
+                let off = ((y * full_w + x) * 4) as usize;
+                let inside = x >= dirty.x
+                    && x < dirty.x + dirty.width
+                    && y >= dirty.y
+                    && y < dirty.y + dirty.height;
+                if inside {
+                    let expected_b = ((y - dirty.y) * 10 + (x - dirty.x)) as u8;
+                    assert_eq!(&dst[off..off + 4], &[expected_b, 0x11, 0x22, 0xFF]);
+                } else {
+                    assert_eq!(&dst[off..off + 4], &[0xAA, 0xAA, 0xAA, 0xAA]);
+                }
+            }
         }
     }
 }

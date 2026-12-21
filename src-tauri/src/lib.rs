@@ -20,8 +20,9 @@ use island_core::bridge::{BridgeEvent, BridgeOptions, HookResult, WslBridge};
 use island_core::settings::IslandSettings;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 
 pub struct AppState {
@@ -36,6 +37,8 @@ pub struct AppState {
     pub(crate) waiting_for_wsl: AtomicBool,
     /// Mirrors the window's click-through state (starts ignoring the mouse).
     ignoring: Arc<AtomicBool>,
+    /// Bumped whenever hover/interaction changes to cancel pending Low-memory transitions.
+    mem_idle_gen: AtomicU64,
     pub(crate) selected_monitor: Mutex<Option<PhysRect>>,
     watcher: FullscreenWatcher,
     pub(crate) tray: Mutex<Option<tray::TrayHandles>>,
@@ -255,6 +258,7 @@ fn setup(app: &AppHandle, cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         hidden_by_fullscreen: AtomicBool::new(false),
         waiting_for_wsl: AtomicBool::new(false),
         ignoring: Arc::new(AtomicBool::new(true)),
+        mem_idle_gen: AtomicU64::new(0),
         selected_monitor: Mutex::new(None),
         watcher: FullscreenWatcher::default(),
         tray: Mutex::new(None),
@@ -287,6 +291,8 @@ fn setup(app: &AppHandle, cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(not(windows))]
     click_through::start_cursor_feed(app.clone(), 0, state.ignoring.clone());
+
+    schedule_webview_memory_target(app, true);
 
     #[cfg(debug_assertions)]
     if std::env::var_os("ISLAND_DEVTOOLS").is_some() {
@@ -326,6 +332,31 @@ fn refresh_now(state: State<'_, AppState>) {
     state.bridge.refresh_now();
 }
 
+fn schedule_webview_memory_target(app: &AppHandle, low: bool) {
+    let state = app.state::<AppState>();
+    let gen = state.mem_idle_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    if !low {
+        if let Some(w) = main_window(app) {
+            win::set_memory_usage_low(&w, false);
+        }
+        return;
+    }
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(10));
+        let Some(state) = handle.try_state::<AppState>() else { return };
+        if state.mem_idle_gen.load(Ordering::SeqCst) != gen || !state.ignoring.load(Ordering::SeqCst) {
+            return;
+        }
+        let main_handle = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            if let Some(w) = main_window(&main_handle) {
+                win::set_memory_usage_low(&w, true);
+            }
+        });
+    });
+}
+
 #[tauri::command]
 fn set_ignore_mouse(app: AppHandle, state: State<'_, AppState>, ignore: bool) {
     if state.ignoring.swap(ignore, Ordering::SeqCst) == ignore {
@@ -334,6 +365,7 @@ fn set_ignore_mouse(app: AppHandle, state: State<'_, AppState>, ignore: bool) {
     if let Some(w) = main_window(&app) {
         win::set_click_through(&w, ignore);
     }
+    schedule_webview_memory_target(&app, ignore);
 }
 
 #[tauri::command]

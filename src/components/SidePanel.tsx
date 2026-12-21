@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { animate, motion, useMotionValue, useTransform } from 'framer-motion';
 import { DisplayInfo, IslandSettings, TelemetrySnapshot, AccountCommand, CommandResult } from '../types/telemetry';
 import { useIslandInteraction } from '../hooks/useIslandInteraction';
@@ -55,7 +55,7 @@ const SIDE_CLOSE_H = spring(0.32, 0.1);
 // Hover breathe & peek notification
 const SIDE_TACTILE = spring(0.3, 0.25);
 
-export const SidePanel: React.FC<SidePanelProps> = ({
+export const SidePanel: React.FC<SidePanelProps> = React.memo(({
   snapshot,
   settings,
   displays,
@@ -261,6 +261,44 @@ export const SidePanel: React.FC<SidePanelProps> = ({
     h: HANDLE_HEIGHT,
   };
 
+  const handleAnimate = useMemo(
+    () =>
+      expanded
+        ? {
+            x: prefersReducedMotion ? 0 : 8,
+            y: isBottom ? 0 : '-50%',
+            opacity: 0,
+            filter: prefersReducedMotion ? 'blur(0px)' : 'blur(4px)',
+          }
+        : {
+            x: 0,
+            y: isBottom ? 0 : '-50%',
+            opacity: 1,
+            filter: 'blur(0px)',
+          },
+    [expanded, isBottom, prefersReducedMotion]
+  );
+
+  const expandedAnimate = useMemo(
+    () =>
+      expanded
+        ? {
+            x: 0,
+            y: isBottom ? 0 : '-50%',
+            opacity: 1,
+            scale: 1,
+            filter: 'blur(0px)',
+          }
+        : {
+            x: prefersReducedMotion ? 0 : 18,
+            y: isBottom ? 0 : '-50%',
+            opacity: 0,
+            scale: prefersReducedMotion ? 1 : 0.97,
+            filter: prefersReducedMotion ? 'blur(0px)' : 'blur(6px)',
+          },
+    [expanded, isBottom, prefersReducedMotion]
+  );
+
   return (
     <div className={`w-full h-full flex justify-end pr-0 pointer-events-none ${alignClass}`}>
       <motion.div
@@ -288,21 +326,7 @@ export const SidePanel: React.FC<SidePanelProps> = ({
         <motion.div
           ref={handleLayerRef}
           initial={false}
-          animate={
-            expanded
-              ? {
-                  x: prefersReducedMotion ? 0 : 8,
-                  y: isBottom ? 0 : '-50%',
-                  opacity: 0,
-                  filter: prefersReducedMotion ? 'blur(0px)' : 'blur(4px)',
-                }
-              : {
-                  x: 0,
-                  y: isBottom ? 0 : '-50%',
-                  opacity: 1,
-                  filter: 'blur(0px)',
-                }
-          }
+          animate={handleAnimate}
           transition={
             genie.genieActive
               ? { duration: 0 }
@@ -347,6 +371,7 @@ export const SidePanel: React.FC<SidePanelProps> = ({
             snapshot={snapshot}
             peek={activePeek}
             isHovered={isHovered && !expanded}
+            active={!expanded}
             onExpand={handleExpand}
           />
         </motion.div>
@@ -355,23 +380,7 @@ export const SidePanel: React.FC<SidePanelProps> = ({
         <motion.div
           ref={expandedLayerRef}
           initial={false}
-          animate={
-            expanded
-              ? {
-                  x: 0,
-                  y: isBottom ? 0 : '-50%',
-                  opacity: 1,
-                  scale: 1,
-                  filter: 'blur(0px)',
-                }
-              : {
-                  x: prefersReducedMotion ? 0 : 18,
-                  y: isBottom ? 0 : '-50%',
-                  opacity: 0,
-                  scale: prefersReducedMotion ? 1 : 0.97,
-                  filter: prefersReducedMotion ? 'blur(0px)' : 'blur(6px)',
-                }
-          }
+          animate={expandedAnimate}
           transition={
             genie.genieActive
               ? { duration: 0 }
@@ -415,6 +424,7 @@ export const SidePanel: React.FC<SidePanelProps> = ({
             width={PANEL_WIDTH}
             height={PANEL_HEIGHT}
             compactLayout
+            isVisible={expanded}
             genieAvailable={genie.genieAvailable}
             onRefresh={onRefresh}
             onCollapse={handleCollapse}
@@ -466,10 +476,11 @@ export const SidePanel: React.FC<SidePanelProps> = ({
             snapshot={snapshot}
             peek={expanded ? overlayPeekRef.current : activePeek}
             isHovered={false}
+            active={false}
             onExpand={handleExpand}
           />
         </motion.div>
       )}
     </div>
   );
-};
+});
