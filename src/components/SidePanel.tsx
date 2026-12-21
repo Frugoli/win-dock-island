@@ -347,6 +347,7 @@ export const SidePanel: React.FC<SidePanelProps> = ({
             snapshot={snapshot}
             peek={activePeek}
             isHovered={isHovered && !expanded}
+            active={!expanded}
             onExpand={handleExpand}
           />
         </motion.div>
@@ -415,6 +416,7 @@ export const SidePanel: React.FC<SidePanelProps> = ({
             width={PANEL_WIDTH}
             height={PANEL_HEIGHT}
             compactLayout
+            isVisible={expanded}
             genieAvailable={genie.genieAvailable}
             onRefresh={onRefresh}
             onCollapse={handleCollapse}
@@ -466,6 +468,7 @@ export const SidePanel: React.FC<SidePanelProps> = ({
             snapshot={snapshot}
             peek={expanded ? overlayPeekRef.current : activePeek}
             isHovered={false}
+            active={false}
             onExpand={handleExpand}
           />
         </motion.div>

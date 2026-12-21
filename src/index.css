@@ -64,10 +64,7 @@
 }
 
 [aria-hidden='true'] .animate-ping,
-[aria-hidden='true'] .animate-pulse,
-[aria-hidden='true'] .animate-eq-1,
-[aria-hidden='true'] .animate-eq-2,
-[aria-hidden='true'] .animate-eq-3 {
+[aria-hidden='true'] .animate-pulse {
   animation-play-state: paused !important;
 }
 
@@ -80,26 +77,6 @@
   display: none;
   width: 0;
   height: 0;
-}
-
-@keyframes eq-bar {
-  0%,
-  100% {
-    transform: scaleY(0.35);
-  }
-  50% {
-    transform: scaleY(1);
-  }
-}
-
-.animate-eq-1 {
-  animation: eq-bar 0.85s ease-in-out infinite;
-}
-.animate-eq-2 {
-  animation: eq-bar 0.65s ease-in-out 0.15s infinite;
-}
-.animate-eq-3 {
-  animation: eq-bar 0.95s ease-in-out 0.3s infinite;
 }
 
 /*

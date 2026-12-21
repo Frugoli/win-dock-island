@@ -374,7 +374,13 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                 exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96, filter: 'blur(3px)' }}
                 transition={{ duration: prefersReducedMotion ? 0.1 : 0.22, delay: prefersReducedMotion ? 0 : 0.06, ease: APPLE_EASE_OUT }}
               >
-                <PeekBanner peek={activePeek} layout="top" width={PEEK_WIDTH} onExpand={handleExpand} />
+                <PeekBanner
+                  peek={activePeek}
+                  layout="top"
+                  width={PEEK_WIDTH}
+                  active={isPeeking}
+                  onExpand={handleExpand}
+                />
               </motion.div>
             ) : (
               <motion.div
@@ -388,6 +394,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                 <CollapsedPill
                   snapshot={snapshot}
                   width={baseCollapsedWidth}
+                  active={!expanded && !isPeeking}
                   onExpand={handleExpand}
                 />
               </motion.div>
@@ -446,6 +453,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
             isDesktopApp={isDesktopApp}
             isRefreshing={isRefreshing}
             nowMs={nowMs}
+            isVisible={expanded}
             genieAvailable={genie.genieAvailable}
             onRefresh={onRefresh}
             onCollapse={handleCollapse}
@@ -491,11 +499,12 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
           className="island-shell overflow-hidden"
         >
           {overlayPeek ? (
-            <PeekBanner peek={overlayPeek} layout="top" width={pillOverlayRect.w} onExpand={handleExpand} />
+            <PeekBanner peek={overlayPeek} layout="top" width={pillOverlayRect.w} active={false} onExpand={handleExpand} />
           ) : (
             <CollapsedPill
               snapshot={snapshot}
               width={pillOverlayRect.w}
+              active={false}
               onExpand={handleExpand}
             />
           )}

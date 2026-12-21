@@ -4,14 +4,16 @@ import { AccountSnapshot, TelemetrySnapshot } from '../types/telemetry';
 import { getUsageStrokeColor, getUsageTextClass, shortWaitingLabel } from '../utils/formatters';
 import { accountColor, pillAccounts, taskAccountLabel, taskColor } from '../utils/accounts';
 import { useStableValue } from '../hooks/useStableValue';
+import { ActivityHalo, Equalizer, PulseDot } from './Equalizer';
 
 interface MiniRingProps {
   percent: number | null;
   color: string;
   isActive: boolean;
+  animate: boolean;
 }
 
-const MiniRing: React.FC<MiniRingProps> = ({ percent, color, isActive }) => {
+const MiniRing: React.FC<MiniRingProps> = ({ percent, color, isActive, animate }) => {
   const radius = 8;
   const circumference = 2 * Math.PI * radius;
   const clamped = percent == null ? 0 : Math.max(0, Math.min(100, percent));
@@ -42,10 +44,7 @@ const MiniRing: React.FC<MiniRingProps> = ({ percent, color, isActive }) => {
           className="transition-[stroke-dashoffset,stroke] duration-500"
         />
       </svg>
-      <span
-        className={`absolute w-1.5 h-1.5 rounded-full ${isActive ? 'animate-ping' : 'opacity-80'}`}
-        style={{ backgroundColor: color }}
-      />
+      <ActivityHalo color={color} active={isActive && animate} />
       <span className="absolute w-1.5 h-1.5 rounded-full" style={{ backgroundColor: color }} />
     </div>
   );
@@ -66,13 +65,14 @@ interface PillSlotProps {
   account: AccountSnapshot | undefined;
   side: 'left' | 'right';
   isActive: boolean;
+  animate: boolean;
 }
 
 /** One account on the pill: ring + session %. An empty slot keeps the pill symmetric. */
-const PillSlot: React.FC<PillSlotProps> = ({ account, side, isActive }) => {
+const PillSlot: React.FC<PillSlotProps> = ({ account, side, isActive, animate }) => {
   if (!account) return <div className="shrink-0 w-[58px]" aria-hidden="true" />;
   const pct = account.sessionLimit?.usedPercent ?? null;
-  const ring = <MiniRing percent={pct} color={accountColor(account)} isActive={isActive} />;
+  const ring = <MiniRing percent={pct} color={accountColor(account)} isActive={isActive} animate={animate} />;
   return (
     <div
       className={`flex items-center gap-1.5 shrink-0 w-[58px] ${side === 'right' ? 'justify-end' : ''}`}
@@ -96,10 +96,11 @@ const PillSlot: React.FC<PillSlotProps> = ({ account, side, isActive }) => {
 interface CollapsedPillProps {
   snapshot: TelemetrySnapshot | null;
   width: number;
+  active?: boolean;
   onExpand: () => void;
 }
 
-export const CollapsedPill: React.FC<CollapsedPillProps> = React.memo(({ snapshot, width, onExpand }) => {
+export const CollapsedPill: React.FC<CollapsedPillProps> = React.memo(({ snapshot, width, active = true, onExpand }) => {
   const tasks = snapshot?.tasks ?? [];
   const runningTasks = tasks.filter((t) => t.status === 'running');
   // A task blocked on the user (permission prompt, question) outranks running ones: once the
@@ -135,7 +136,7 @@ export const CollapsedPill: React.FC<CollapsedPillProps> = React.memo(({ snapsho
             : 'Clique para expandir o painel de limites e tasks'
       }
     >
-      {!noAccounts && <PillSlot account={left} side="left" isActive={isRunning(left)} />}
+      {!noAccounts && <PillSlot account={left} side="left" isActive={isRunning(left)} animate={active} />}
 
       {/* Center: waiting-on-you cue, live task equalizer, or subtle divider */}
       <div className="flex items-center justify-center min-w-0 flex-1 px-1">
@@ -146,17 +147,9 @@ export const CollapsedPill: React.FC<CollapsedPillProps> = React.memo(({ snapsho
             }`}
           >
             {waitingTask ? (
-              <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse shrink-0" aria-hidden="true" />
+              <PulseDot className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0" active={active} />
             ) : (
-              <div className="flex items-end gap-[2px] h-2.5 shrink-0">
-                {['animate-eq-1', 'animate-eq-2', 'animate-eq-3'].map((anim) => (
-                  <span
-                    key={anim}
-                    className={`w-[2px] h-full rounded-full ${anim}`}
-                    style={{ backgroundColor: primaryColor }}
-                  />
-                ))}
-              </div>
+              <Equalizer color={primaryColor} active={active} />
             )}
             <div className="relative flex-1 min-w-0 h-[14px] flex items-center overflow-hidden">
               <AnimatePresence mode="popLayout" initial={false}>
@@ -187,7 +180,7 @@ export const CollapsedPill: React.FC<CollapsedPillProps> = React.memo(({ snapsho
         )}
       </div>
 
-      {!noAccounts && <PillSlot account={right} side="right" isActive={isRunning(right)} />}
+      {!noAccounts && <PillSlot account={right} side="right" isActive={isRunning(right)} animate={active} />}
     </button>
   );
 });
