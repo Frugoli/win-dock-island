@@ -1,0 +1,19 @@
+[package]
+name = "dock-settings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+crossbeam-channel.workspace = true
+dock-core.workspace = true
+egui.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+egui-wgpu.workspace = true
+egui-winit.workspace = true
+pollster.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+wgpu.workspace = true
+winit.workspace = true

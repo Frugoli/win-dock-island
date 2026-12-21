@@ -1,0 +1,6 @@
+{
+  // hooks de outra ferramenta: precisam sobreviver ao install
+  "other-tool": {
+    "Stop": [{ "hooks": [{ "type": "command", "command": "echo other-tool" }] }]
+  }
+}

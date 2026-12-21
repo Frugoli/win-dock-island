@@ -1,0 +1,43 @@
+{
+  "name": "win-dock-island",
+  "version": "1.0.0",
+  "author": "Henri",
+  "description": "Win Dock Island: Dock estilo macOS (Rust/wgpu) + Dynamic Island (Tauri 2) para Windows 11, com limites, modelos e tarefas do Claude Code, Codex e Google Antigravity (WSL2)",
+  "scripts": {
+    "dev": "vite",
+    "dev:vite": "vite",
+    "dev:web": "vite",
+    "build:renderer": "vite build",
+    "build": "npm run build:renderer",
+    "build:win": "bash scripts/build-win-tauri.sh",
+    "build:win:debug": "bash scripts/build-win-tauri.sh --debug",
+    "build:win:dev": "bash scripts/build-win-tauri.sh --dev",
+    "tauri": "tauri",
+    "collector": "node collector/index.mjs",
+    "hooks:install": "node collector/install-hooks.mjs",
+    "hooks:uninstall": "node collector/install-hooks.mjs --uninstall",
+    "test:collector": "node --test collector/__tests__/*.test.mjs",
+    "test:rust": "cargo test",
+    "typecheck": "tsc --noEmit",
+    "test:rust:win": "cargo xwin check --target x86_64-pc-windows-msvc --workspace",
+    "test": "npm run typecheck && npm run test:collector && npm run test:rust"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.13.0",
+    "framer-motion": "^11.15.0",
+    "lucide-react": "^0.469.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1",
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "^4.3.4",
+    "autoprefixer": "^10.4.20",
+    "postcss": "^8.4.49",
+    "tailwindcss": "^3.4.17",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.7"
+  }
+}

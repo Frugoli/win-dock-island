@@ -1,0 +1,27 @@
+# Dependências e builds
+node_modules/
+dist/
+target/
+src-tauri/target/
+src-tauri/gen/
+coverage/
+.vite/
+*.profraw
+*.profdata
+
+# Saída dos scripts de verificação (screenshots)
+scripts/dev/out/
+
+# Segredos e arquivos locais
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.bak
+
+# Sistema e logs
+*.log
+.DS_Store
+Thumbs.db

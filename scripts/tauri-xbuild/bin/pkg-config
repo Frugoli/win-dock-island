@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Stub used only while cross-compiling the Windows build from WSL.
+# tauri-cli probes `pkg-config ayatana-appindicator3-0.1` whenever the app uses the tray-icon
+# feature, even for a Windows target, and panics ("Can't detect any appindicator library")
+# when it is missing. The answer is never used for Windows, so any existing dir is enough.
+dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+case " $* " in
+  *ayatana-appindicator3-0.1*)
+    case " $* " in
+      *--variable=libdir*) echo "$dir" ;;
+      *) echo "-L$dir" ;;
+    esac
+    exit 0 ;;
+esac
+exit 1

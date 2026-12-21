@@ -1,0 +1,102 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/dock-core",
+    "crates/dock-win32",
+    "crates/dock-render",
+    "crates/dock-settings",
+    "crates/dock-app",
+    "src-tauri",
+    "src-tauri/core",
+]
+# `cargo test` / `cargo clippy` sem `--workspace` rodam no Linux/WSL: o app Tauri (src-tauri)
+# precisa do WebKitGTK no Linux e só é compilado para Windows (scripts/build-win-tauri.sh).
+default-members = [
+    "crates/dock-core",
+    "crates/dock-win32",
+    "crates/dock-render",
+    "crates/dock-settings",
+    "crates/dock-app",
+    "src-tauri/core",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+dock-core = { path = "crates/dock-core" }
+dock-win32 = { path = "crates/dock-win32" }
+dock-render = { path = "crates/dock-render" }
+dock-settings = { path = "crates/dock-settings" }
+dock-app = { path = "crates/dock-app" }
+
+bytemuck = { version = "1.25", features = ["derive"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clap = { version = "4.6", features = ["derive"] }
+crossbeam-channel = "0.5"
+dirs = "7"
+egui = "0.31"
+egui-wgpu = "0.31"
+egui-winit = "0.31"
+fontdue = "0.9"
+parking_lot = "0.12"
+pollster = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2"
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.29", features = ["v4", "serde"] }
+wgpu = "24"
+winit = "0.30"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WiFi",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Xps",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_Shutdown",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# Um único binário com a dock (Rust/wgpu) e a Dynamic Island (Tauri).
+# panic = "unwind" é obrigatório: o wnd_proc da dock usa catch_unwind para que um panic nunca
+# atravesse a fronteira `extern "system"`, e o panic hook restaura a taskbar nativa.
+# opt-level 3 (da dock) em vez de "s" (da island): a lupa/física roda a 60-120 FPS.
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"

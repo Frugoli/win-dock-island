@@ -1,0 +1,19 @@
+[package]
+name = "dock-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+dock-core.workspace = true
+fontdue.workspace = true
+
+[dev-dependencies]
+naga = { version = "24", features = ["wgsl-in"] }
+
+[target.'cfg(windows)'.dependencies]
+pollster.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true
+windows.workspace = true
