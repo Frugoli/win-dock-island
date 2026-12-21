@@ -17,7 +17,8 @@ use dock_win32::{
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 const MAX_THUMBNAIL_WIDTH: u32 = 392;
 const MAX_THUMBNAIL_HEIGHT: u32 = 256;
@@ -29,6 +30,83 @@ const DRAG_THRESHOLD_PX: f32 = 8.0;
 const SAVE_DEBOUNCE_SECS: f32 = 0.75;
 const MENU_ICON_SIZE: u32 = 32;
 const STACK_ICON_SIZE: u32 = 64;
+
+/// Safety-net polling cadences when event hooks (SHELLHOOK, WinEvents, IndicatorPoller) are active.
+pub const WINDOWS_SAFETY_POLL_INTERVAL: Duration = Duration::from_secs(5);
+pub const CORNERS_SAFETY_POLL_INTERVAL: Duration = Duration::from_secs(5);
+pub const RECYCLE_BIN_POLL_INTERVAL: Duration = Duration::from_secs(20);
+pub const STATUS_OS_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+fn poll_perf_logging_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("DOCK_PERF_POLL")
+            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+            .unwrap_or(false)
+    })
+}
+
+/// Optional per-step timing accumulator for `poll_os_state_scheduled`, enabled via `DOCK_PERF_POLL=1`.
+#[derive(Debug)]
+struct PollTimings {
+    window_start: Instant,
+    samples: u32,
+    windows_us: u64,
+    corners_us: u64,
+    recycle_bin_us: u64,
+    status_us: u64,
+    icons_us: u64,
+}
+
+impl PollTimings {
+    fn new() -> Self {
+        Self {
+            window_start: Instant::now(),
+            samples: 0,
+            windows_us: 0,
+            corners_us: 0,
+            recycle_bin_us: 0,
+            status_us: 0,
+            icons_us: 0,
+        }
+    }
+
+    fn record(
+        &mut self,
+        now: Instant,
+        windows_us: u64,
+        corners_us: u64,
+        recycle_bin_us: u64,
+        status_us: u64,
+        icons_us: u64,
+    ) {
+        self.samples += 1;
+        self.windows_us += windows_us;
+        self.corners_us += corners_us;
+        self.recycle_bin_us += recycle_bin_us;
+        self.status_us += status_us;
+        self.icons_us += icons_us;
+        if now.duration_since(self.window_start) >= Duration::from_secs(60) && self.samples > 0 {
+            let n = self.samples as u64;
+            tracing::debug!(
+                samples = self.samples,
+                avg_windows_us = self.windows_us / n,
+                avg_corners_us = self.corners_us / n,
+                avg_recycle_bin_us = self.recycle_bin_us / n,
+                avg_status_us = self.status_us / n,
+                avg_icons_us = self.icons_us / n,
+                "dock poll_os_state 60s averages"
+            );
+            self.window_start = now;
+            self.samples = 0;
+            self.windows_us = 0;
+            self.corners_us = 0;
+            self.recycle_bin_us = 0;
+            self.status_us = 0;
+            self.icons_us = 0;
+        }
+    }
+}
 
 /// Keyboard modifiers held during a mouse event.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +208,12 @@ pub struct DockController {
     mru: Vec<u64>,
     /// Last local minute rendered on the status clock (Unix timestamp / 60).
     last_clock_minute: Option<i64>,
+    last_windows_poll: Option<Instant>,
+    last_corners_poll: Option<Instant>,
+    last_recycle_bin_poll: Option<Instant>,
+    last_status_poll: Option<Instant>,
+    icons_dirty: bool,
+    poll_timings: PollTimings,
     save_pending: Option<f32>,
     applied_autostart: Option<bool>,
     applied_corner_rounding: Option<bool>,
@@ -208,6 +292,12 @@ impl DockController {
             active_window_hwnds: HashSet::new(),
             mru: Vec::new(),
             last_clock_minute: None,
+            last_windows_poll: None,
+            last_corners_poll: None,
+            last_recycle_bin_poll: None,
+            last_status_poll: None,
+            icons_dirty: true,
+            poll_timings: PollTimings::new(),
             save_pending: None,
             applied_autostart: None,
             applied_corner_rounding: None,
@@ -367,9 +457,41 @@ impl DockController {
     // OS state
     // ------------------------------------------------------------------------------------
 
-    /// Refreshes open windows, Windows 11 dark/light theme, recycle bin, icons, and power/tray status.
+    /// Milliseconds until the next local minute boundary (+ 50 ms margin) for scheduling
+    /// the status clock without polling every second.
+    pub fn ms_until_next_minute(now: chrono::DateTime<Local>) -> u32 {
+        use chrono::Timelike;
+        let elapsed_ms = now.second() * 1_000 + now.nanosecond() / 1_000_000;
+        let remaining = 60_000u32.saturating_sub(elapsed_ms);
+        remaining.saturating_add(50).clamp(100, 60_100)
+    }
+
+    /// Returns `true` when the controller has pending timer/press/settings work that requires
+    /// running `tick_and_build_scene` even while no animation is active.
+    pub fn has_pending_tick_work(&self) -> bool {
+        self.press.is_some()
+            || self.save_pending.is_some()
+            || !self.settings_rx.is_empty()
+            || !self.pending_thumbnail_uploads.is_empty()
+    }
+
+    /// Refreshes all OS state immediately (startup, display/theme change, and unit tests).
     /// Returns `true` when any visually relevant OS state changed and a redraw is warranted.
     pub fn poll_os_state(&mut self) -> bool {
+        self.poll_os_state_inner(Instant::now(), true, false)
+    }
+
+    /// Scheduled background poll with separated cadences:
+    /// - windows & window corners: 5 s safety net (SHELLHOOK / WinEvents handle real-time updates)
+    /// - recycle bin: 20 s (explicit Dock actions refresh immediately)
+    /// - status indicators & system theme/metrics: 5 s (network/volume come from background thread)
+    /// - item icons: only when the item list, theme, or atlas changed.
+    pub fn poll_os_state_scheduled(&mut self, now: Instant, fast_windows: bool) -> bool {
+        self.poll_os_state_inner(now, false, fast_windows)
+    }
+
+    fn poll_os_state_inner(&mut self, now: Instant, force_all: bool, fast_windows: bool) -> bool {
+        let measure = poll_perf_logging_enabled();
         let prev_screen = (
             self.state.screen_width,
             self.state.screen_height,
@@ -384,29 +506,107 @@ impl DockController {
         let prev_items = self.state.items.clone();
         let prev_atlas_dirty = self.atlas.is_dirty();
 
-        let metrics = self.os.screen_metrics();
-        self.state.screen_width = metrics.width;
-        self.state.screen_height = metrics.height;
-        self.state.system_is_dark = self.os.is_system_dark_mode();
-        self.refresh_windows();
-        // Windows shown again, new ones, a changed work area (the hook follows the rest).
-        self.os.refresh_window_corners();
-        // Explorer shows its hidden taskbar again now and then (its hook hides it at once).
-        self.os.enforce_native_taskbar_hidden();
-        if let Ok(rb) = self.os.query_recycle_bin() {
-            self.state.recycle_bin = rb;
-        }
-        self.status_bar.refresh_os(self.os.as_ref());
-        self.ensure_item_icons_loaded();
+        let do_windows = force_all
+            || fast_windows
+            || self
+                .last_windows_poll
+                .is_none_or(|t| now.duration_since(t) >= WINDOWS_SAFETY_POLL_INTERVAL);
+        let do_corners = force_all
+            || self
+                .last_corners_poll
+                .is_none_or(|t| now.duration_since(t) >= CORNERS_SAFETY_POLL_INTERVAL);
+        let do_recycle_bin = force_all
+            || self
+                .last_recycle_bin_poll
+                .is_none_or(|t| now.duration_since(t) >= RECYCLE_BIN_POLL_INTERVAL);
+        let do_status = force_all
+            || self
+                .last_status_poll
+                .is_none_or(|t| now.duration_since(t) >= STATUS_OS_POLL_INTERVAL);
 
-        let clock_changed = self.state.config.show_status_pill
-            && self.last_clock_minute != Some(Local::now().timestamp().div_euclid(60));
+        let mut windows_us = 0u64;
+        let mut corners_us = 0u64;
+        let mut recycle_bin_us = 0u64;
+        let mut status_us = 0u64;
+        let mut icons_us = 0u64;
+
+        if do_status {
+            let t0 = measure.then(Instant::now);
+            let metrics = self.os.screen_metrics();
+            self.state.screen_width = metrics.width;
+            self.state.screen_height = metrics.height;
+            self.state.system_is_dark = self.os.is_system_dark_mode();
+            // Explorer shows its hidden taskbar again now and then (its hook hides it at once).
+            self.os.enforce_native_taskbar_hidden();
+            self.status_bar.refresh_os(self.os.as_ref());
+            self.last_status_poll = Some(now);
+            if let Some(s) = t0 {
+                status_us = s.elapsed().as_micros() as u64;
+            }
+        }
+
+        if do_windows {
+            let t0 = measure.then(Instant::now);
+            self.refresh_windows();
+            self.last_windows_poll = Some(now);
+            if let Some(s) = t0 {
+                windows_us = s.elapsed().as_micros() as u64;
+            }
+        }
+
+        if do_corners {
+            let t0 = measure.then(Instant::now);
+            // Windows shown again, new ones, a changed work area (the hook follows the rest).
+            self.os.refresh_window_corners();
+            self.last_corners_poll = Some(now);
+            if let Some(s) = t0 {
+                corners_us = s.elapsed().as_micros() as u64;
+            }
+        }
+
+        if do_recycle_bin {
+            let t0 = measure.then(Instant::now);
+            if let Ok(rb) = self.os.query_recycle_bin() {
+                self.state.recycle_bin = rb;
+            }
+            self.last_recycle_bin_poll = Some(now);
+            if let Some(s) = t0 {
+                recycle_bin_us = s.elapsed().as_micros() as u64;
+            }
+        }
+
         let screen_changed = prev_screen
             != (
                 self.state.screen_width,
                 self.state.screen_height,
                 self.state.system_is_dark,
             );
+        let items_changed = prev_items != self.state.items;
+        if force_all || items_changed || screen_changed {
+            self.icons_dirty = true;
+        }
+
+        if self.icons_dirty || self.atlas.has_overflowed() {
+            let t0 = measure.then(Instant::now);
+            self.ensure_item_icons_loaded();
+            if let Some(s) = t0 {
+                icons_us = s.elapsed().as_micros() as u64;
+            }
+        }
+
+        if measure {
+            self.poll_timings.record(
+                now,
+                windows_us,
+                corners_us,
+                recycle_bin_us,
+                status_us,
+                icons_us,
+            );
+        }
+
+        let clock_changed = self.state.config.show_status_pill
+            && self.last_clock_minute != Some(Local::now().timestamp().div_euclid(60));
         let rb_changed = prev_rb != self.state.recycle_bin;
         let status_changed = prev_status
             != (
@@ -414,7 +614,6 @@ impl DockController {
                 self.status_bar.network,
                 self.status_bar.volume,
             );
-        let items_changed = prev_items != self.state.items;
         let atlas_became_dirty = !prev_atlas_dirty && self.atlas.is_dirty();
 
         clock_changed
@@ -437,7 +636,13 @@ impl DockController {
                 self.bump_mru(focused.hwnd);
             }
             self.active_window_hwnds = live_hwnds;
+            let prev_len = self.state.items.len();
             self.state.sync_windows(&windows);
+            if self.state.items.len() != prev_len
+                || self.state.items.iter().any(|it| self.atlas.get(&it.id).is_none())
+            {
+                self.icons_dirty = true;
+            }
         }
     }
 
@@ -479,12 +684,17 @@ impl DockController {
     // ------------------------------------------------------------------------------------
 
     fn ensure_item_icons_loaded(&mut self) {
-        if self.atlas.has_overflowed() {
+        let dark = self.state.config.is_dark(self.state.system_is_dark);
+        let overflowed = self.atlas.has_overflowed();
+        let theme_changed = self.icons_dark.is_some_and(|d| d != dark);
+        if !self.icons_dirty && !overflowed && !theme_changed && self.icons_dark.is_some() {
+            return;
+        }
+        if overflowed {
             tracing::info!("texture atlas full: rebuilding");
             self.atlas.reset();
         }
-        let dark = self.state.config.is_dark(self.state.system_is_dark);
-        if self.icons_dark.is_some_and(|d| d != dark) {
+        if theme_changed {
             // Monochrome Win11 glyphs (Task View, Search) follow the theme.
             self.atlas.reset();
         }
@@ -516,6 +726,7 @@ impl DockController {
             });
             let _ = self.atlas.insert(&item.id, img.width, img.height, &img.pixels);
         }
+        self.icons_dirty = false;
     }
 
     /// Loads small shell icons for files (Jump List rows, Stack entries) into the atlas.
@@ -571,6 +782,7 @@ impl DockController {
                     self.resolve_pinned_shortcuts();
                     self.apply_os_policies();
                     self.mark_config_dirty();
+                    self.icons_dirty = true;
                     self.ensure_item_icons_loaded();
                 }
                 SettingsEvent::ResetDefaults => {
@@ -1018,6 +1230,7 @@ impl DockController {
         }
         self.resolve_pinned_shortcuts();
         self.config_changed_from_dock(false);
+        self.icons_dirty = true;
         self.ensure_item_icons_loaded();
     }
 
@@ -1308,6 +1521,7 @@ impl DockController {
                         app_user_model_id: item.aumid.clone(),
                     });
                     self.config_changed_from_dock(false);
+                    self.icons_dirty = true;
                     self.ensure_item_icons_loaded();
                 }
             }
@@ -2232,6 +2446,42 @@ mod tests {
         ctrl.flush_os_policies();
         assert!(!ctrl.has_pending_os_policy());
         assert!(!mock.state.lock().taskbar_hidden);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ms_until_next_minute_targets_minute_boundary() {
+        use chrono::TimeZone;
+        let t0 = Local.with_ymd_and_hms(2026, 12, 21, 10, 0, 0).unwrap();
+        assert_eq!(DockController::ms_until_next_minute(t0), 60_050);
+        let t59 = Local.with_ymd_and_hms(2026, 12, 21, 10, 0, 59).unwrap();
+        assert_eq!(DockController::ms_until_next_minute(t59), 1_050);
+    }
+
+    #[test]
+    fn scheduled_poll_separates_windows_corners_and_recycle_bin_cadences() {
+        let (mut ctrl, mock, dir) = make_controller();
+        ctrl.tick_and_build_scene(0.0);
+        let base = Instant::now();
+
+        // First scheduled poll runs all cadences; subsequent 1s ticks skip them until intervals elapse.
+        let _ = ctrl.poll_os_state_scheduled(base, false);
+        mock.state.lock().recycle_bin.item_count = 3;
+
+        // After 3s: none of the 5s/20s cadences are due, so recycle_bin stays at previous value.
+        let changed_3s = ctrl.poll_os_state_scheduled(base + Duration::from_secs(3), false);
+        assert!(!changed_3s);
+        assert_eq!(ctrl.state.recycle_bin.item_count, 0);
+
+        // After 6s: 5s safety cadence runs, but 20s recycle bin cadence is still skipped.
+        let _ = ctrl.poll_os_state_scheduled(base + Duration::from_secs(6), false);
+        assert_eq!(ctrl.state.recycle_bin.item_count, 0);
+
+        // After 21s: 20s recycle bin cadence fires and reports change.
+        let changed_21s = ctrl.poll_os_state_scheduled(base + Duration::from_secs(21), false);
+        assert!(changed_21s);
+        assert_eq!(ctrl.state.recycle_bin.item_count, 3);
 
         let _ = std::fs::remove_dir_all(dir);
     }
