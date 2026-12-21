@@ -15,5 +15,6 @@ naga = { version = "24", features = ["wgsl-in"] }
 [target.'cfg(windows)'.dependencies]
 pollster.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 wgpu.workspace = true
 windows.workspace = true

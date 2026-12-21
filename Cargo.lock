@@ -1186,6 +1186,7 @@ dependencies = [
  "naga",
  "pollster",
  "thiserror 2.0.21",
+ "tracing",
  "wgpu",
  "windows 0.62.2",
 ]

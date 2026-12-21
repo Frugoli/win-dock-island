@@ -331,31 +331,38 @@ fn create_offscreen_targets(
     (target_texture, target_view, readback_buf, padded_bytes_per_row)
 }
 
+fn request_adapter_for_backend(backends: wgpu::Backends) -> Option<wgpu::Adapter> {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends,
+        ..Default::default()
+    });
+    // Hardware adapter first, then software fallback (WARP on DX12) before giving up on the backend.
+    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    }))
+    .or_else(|| {
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: true,
+        }))
+    })
+}
+
 impl GpuDockRenderer {
     /// Initializes the GPU offscreen pipeline + per-pixel alpha layered presenter for `hwnd`.
     pub fn new(hwnd: HWND, width: u32, height: u32, atlas: &mut TextureAtlas) -> Result<Self, RenderError> {
         let width = width.max(1);
         let height = height.max(1);
 
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::DX12 | wgpu::Backends::VULKAN,
-            ..Default::default()
-        });
-
-        // Try hardware adapter first, then fall back cleanly to WARP software adapter if needed.
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))
-        .or_else(|| {
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::LowPower,
-                compatible_surface: None,
-                force_fallback_adapter: true,
-            }))
-        })
-        .ok_or(RenderError::NoAdapter)?;
+        // Request DX12 exclusively first so Vulkan (vulkan-1.dll / nvoglv64.dll and its
+        // background driver threads) is never loaded unless DX12 is completely unavailable.
+        let adapter = request_adapter_for_backend(wgpu::Backends::DX12)
+            .or_else(|| request_adapter_for_backend(wgpu::Backends::VULKAN))
+            .ok_or(RenderError::NoAdapter)?;
+        tracing::info!(adapter = ?adapter.get_info(), "dock GPU adapter selected");
 
         let limits = wgpu::Limits::default().using_resolution(adapter.limits());
         let (device, queue) = pollster::block_on(adapter.request_device(
