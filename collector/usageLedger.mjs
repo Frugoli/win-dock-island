@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import readline from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
 import { computeUsageCostUSD, normalizeModelId } from './pricing.mjs';
 import { formatClaudeModelName } from './claudeCollector.mjs';
@@ -10,7 +12,7 @@ import { formatCodexModelName } from './codexCollector.mjs';
 
 const WINDOW_DAYS = 91;
 const STALE_DEDUP_MS = 24 * 60 * 60 * 1000;
-const DEFAULT_CHUNK_BYTES = 1024 * 1024; // 1 MB per read slice (<= 4 MB cap)
+const DEFAULT_CHUNK_BYTES = 256 * 1024; // 256 KB reusable read buffer to keep V8 RSS peaks low
 const YIELD_EVERY_LINES = 300;
 const PROGRESS_INTERVAL_MS = 200;
 
@@ -208,17 +210,23 @@ function createAgyProjectLookup(agyBase, homeDir) {
       // Fallback first so conversation_summaries.db takes precedence when present.
       if (nextHistSig !== 'none') {
         try {
-          const raw = await fs.readFile(histPath, 'utf8');
-          for (const line of raw.split('\n')) {
-            if (!line.startsWith('{')) continue;
-            try {
-              const obj = JSON.parse(line);
-              if (obj?.conversationId && typeof obj.workspace === 'string' && obj.workspace.trim()) {
-                nextMap.set(String(obj.conversationId), normalizeProjectName(obj.workspace, homeDir));
+          const stream = createReadStream(histPath, { encoding: 'utf8', highWaterMark: 64 * 1024 });
+          const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+          try {
+            for await (const line of rl) {
+              if (!line.startsWith('{')) continue;
+              try {
+                const obj = JSON.parse(line);
+                if (obj?.conversationId && typeof obj.workspace === 'string' && obj.workspace.trim()) {
+                  nextMap.set(String(obj.conversationId), normalizeProjectName(obj.workspace, homeDir));
+                }
+              } catch {
+                // ignore malformed history line
               }
-            } catch {
-              // ignore malformed history line
             }
+          } finally {
+            rl.close();
+            stream.destroy();
           }
         } catch {
           // ignore unreadable history.jsonl
@@ -809,36 +817,40 @@ export function createUsageLedger({
     try {
       fh = await fs.open(filePath, 'r');
       const decoder = new StringDecoder('utf8');
+      const readBuf = Buffer.allocUnsafe(Math.min(chunkBytes, Math.max(1, stat.size - state.offset)));
       let pos = state.offset;
       let carry = state.partialLine;
       let linesSinceYield = 0;
 
       while (pos < stat.size) {
-        const toRead = Math.min(chunkBytes, stat.size - pos);
-        const buf = Buffer.allocUnsafe(toRead);
-        const { bytesRead } = await fh.read(buf, 0, toRead, pos);
+        const toRead = Math.min(readBuf.length, stat.size - pos);
+        const { bytesRead } = await fh.read(readBuf, 0, toRead, pos);
         if (bytesRead <= 0) break;
         pos += bytesRead;
 
-        const text = carry + decoder.write(buf.subarray(0, bytesRead));
-        const lines = text.split('\n');
-        carry = lines.pop() ?? '';
-
-        for (let i = 0; i < lines.length; i++) {
-          const line = lines[i].trim();
+        const text = carry + decoder.write(readBuf.subarray(0, bytesRead));
+        let lineStart = 0;
+        let lineIdx = 0;
+        let nl = text.indexOf('\n', lineStart);
+        while (nl !== -1) {
+          const line = text.slice(lineStart, nl).trim();
+          lineStart = nl + 1;
           if (line) {
-            const entry = parseEventLine(line, state, minDayKey, `${pos}:${i}`);
+            const entry = parseEventLine(line, state, minDayKey, `${pos}:${lineIdx}`);
             if (entry) {
               commitEntry(state, entry);
               modified = true;
             }
           }
+          lineIdx += 1;
           linesSinceYield += 1;
           if (linesSinceYield >= YIELD_EVERY_LINES) {
             linesSinceYield = 0;
             await yieldLoop();
           }
+          nl = text.indexOf('\n', lineStart);
         }
+        carry = lineStart < text.length ? text.slice(lineStart) : '';
 
         if (pos < stat.size) {
           await yieldLoop();

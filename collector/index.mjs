@@ -122,6 +122,18 @@ function emit(obj) {
 }
 
 const PERF_EMIT_LOG = /^(1|true|yes)$/i.test(process.env.ISLAND_PERF_EMIT || '');
+const PERF_MEM_LOG = /^(1|true|yes)$/i.test(process.env.ISLAND_PERF_MEM || '');
+
+if (PERF_MEM_LOG) {
+  const memTimer = setInterval(() => {
+    const m = process.memoryUsage();
+    const mb = (n) => (n / (1024 * 1024)).toFixed(1);
+    process.stderr.write(
+      `[collector:mem] ${new Date().toISOString()} rss=${mb(m.rss)}MB heapUsed=${mb(m.heapUsed)}MB heapTotal=${mb(m.heapTotal)}MB external=${mb(m.external)}MB\n`
+    );
+  }, 60_000);
+  if (typeof memTimer.unref === 'function') memTimer.unref();
+}
 
 export function hashSnapshotContent(data, usageHash = null) {
   if (!data || typeof data !== 'object') return '';
