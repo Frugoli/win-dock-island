@@ -1,16 +1,24 @@
 #![cfg(windows)]
 
-use crate::model::{SettingsEvent, SettingsPanel};
+use crate::model::{SettingsEvent, SettingsPanel, SettingsTab};
+use crate::theme::{Win11Palette, install_win11_fonts};
 use crossbeam_channel::Sender;
 use dock_core::DockConfig;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
+use windows::core::BOOL;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::platform::windows::{EventLoopBuilderExtWindows, WindowAttributesExtWindows};
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowId};
 
 #[derive(Debug, Error)]
@@ -30,6 +38,8 @@ pub enum SettingsCommand {
     Open { config: DockConfig, system_is_dark: bool },
     /// The Dock changed its config (context menu toggles); refresh an open window.
     Sync { config: DockConfig, system_is_dark: bool },
+    /// Switches the active tab in an open settings window.
+    SelectTab(SettingsTab),
     /// Closes the window (releasing its GPU memory) but keeps the event loop alive, so the
     /// host can be reused by a Dock that is started again in the same process.
     Close,
@@ -45,6 +55,7 @@ struct GpuSettingsState {
     egui_ctx: egui::Context,
     egui_winit: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
+    last_chrome_dark: Option<bool>,
 }
 
 struct SettingsApp {
@@ -55,15 +66,95 @@ struct SettingsApp {
     next_repaint: Option<Instant>,
 }
 
+fn window_hwnd(window: &Window) -> Option<HWND> {
+    let handle = window.window_handle().ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut std::ffi::c_void)),
+        _ => None,
+    }
+}
+
+/// Converts an `egui::Color32` to a Win32 `COLORREF` (`0x00BBGGRR`).
+fn color32_to_colorref(c: egui::Color32) -> u32 {
+    (c.r() as u32) | ((c.g() as u32) << 8) | ((c.b() as u32) << 16)
+}
+
+/// Applies Windows 11 native title bar styling (immersive dark/light mode, rounded corners,
+/// and caption color synced with the Win11 Settings backdrop).
+fn apply_win11_window_chrome(window: &Window, dark: bool) {
+    let Some(hwnd) = window_hwnd(window) else {
+        return;
+    };
+    let palette = Win11Palette::for_mode(dark);
+    let dark_flag = BOOL::from(dark);
+    let corner_pref = DWMWCP_ROUND;
+    let caption_color = color32_to_colorref(palette.backdrop);
+    let text_color = color32_to_colorref(palette.text_primary);
+
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark_flag as *const BOOL).cast(),
+            std::mem::size_of::<BOOL>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            std::ptr::from_ref(&corner_pref).cast(),
+            std::mem::size_of_val(&corner_pref) as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            (&caption_color as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TEXT_COLOR,
+            (&text_color as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
+fn backdrop_clear_color(dark: bool, is_srgb: bool) -> wgpu::Color {
+    let c = Win11Palette::for_mode(dark).backdrop;
+    let to_channel = |v: u8| {
+        let s = (v as f64) / 255.0;
+        if is_srgb {
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        } else {
+            s
+        }
+    };
+    wgpu::Color {
+        r: to_channel(c.r()),
+        g: to_channel(c.g()),
+        b: to_channel(c.b()),
+        a: 1.0,
+    }
+}
+
 impl SettingsApp {
     fn open_window(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some(gpu) = &self.gpu {
+        let dark = self.panel.effective_dark();
+        if let Some(gpu) = &mut self.gpu {
+            if gpu.last_chrome_dark != Some(dark) {
+                apply_win11_window_chrome(&gpu.window, dark);
+                gpu.last_chrome_dark = Some(dark);
+            }
             gpu.window.set_minimized(false);
             gpu.window.focus_window();
             gpu.window.request_redraw();
             return;
         }
-        match create_gpu_state(event_loop) {
+        match create_gpu_state(event_loop, dark) {
             Ok(gpu) => {
                 gpu.window.request_redraw();
                 self.gpu = Some(gpu);
@@ -82,11 +173,14 @@ impl SettingsApp {
     }
 }
 
-fn create_gpu_state(event_loop: &ActiveEventLoop) -> Result<GpuSettingsState, SettingsWindowError> {
+fn create_gpu_state(
+    event_loop: &ActiveEventLoop,
+    initial_dark: bool,
+) -> Result<GpuSettingsState, SettingsWindowError> {
     let attrs = Window::default_attributes()
         .with_title("Ajustes do Dock — Win Dock Island")
-        .with_inner_size(LogicalSize::new(780.0, 560.0))
-        .with_min_inner_size(LogicalSize::new(660.0, 460.0))
+        .with_inner_size(LogicalSize::new(880.0, 620.0))
+        .with_min_inner_size(LogicalSize::new(700.0, 500.0))
         // Own class name: winit and tao (Tauri, same process) both default to "Window Class".
         .with_class_name("DockWin11SettingsWindow");
     let window = Arc::new(
@@ -94,6 +188,7 @@ fn create_gpu_state(event_loop: &ActiveEventLoop) -> Result<GpuSettingsState, Se
             .create_window(attrs)
             .map_err(|e| SettingsWindowError::Window(e.to_string()))?,
     );
+    apply_win11_window_chrome(&window, initial_dark);
     let size = window.inner_size();
 
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
@@ -141,6 +236,7 @@ fn create_gpu_state(event_loop: &ActiveEventLoop) -> Result<GpuSettingsState, Se
     surface.configure(&device, &surface_config);
 
     let egui_ctx = egui::Context::default();
+    install_win11_fonts(&egui_ctx);
     let egui_winit = egui_winit::State::new(
         egui_ctx.clone(),
         egui::ViewportId::ROOT,
@@ -159,6 +255,7 @@ fn create_gpu_state(event_loop: &ActiveEventLoop) -> Result<GpuSettingsState, Se
         egui_ctx,
         egui_winit,
         egui_renderer,
+        last_chrome_dark: Some(initial_dark),
     })
 }
 
@@ -172,13 +269,30 @@ impl ApplicationHandler<SettingsCommand> for SettingsApp {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, command: SettingsCommand) {
         match command {
-            SettingsCommand::Open { config, system_is_dark } => {
+            SettingsCommand::Open {
+                config,
+                system_is_dark,
+            } => {
                 self.panel.sync_external(config, system_is_dark);
                 self.panel.status_banner = None;
                 self.open_window(event_loop);
             }
-            SettingsCommand::Sync { config, system_is_dark } => {
+            SettingsCommand::Sync {
+                config,
+                system_is_dark,
+            } => {
                 self.panel.sync_external(config, system_is_dark);
+                let dark = self.panel.effective_dark();
+                if let Some(gpu) = &mut self.gpu {
+                    if gpu.last_chrome_dark != Some(dark) {
+                        apply_win11_window_chrome(&gpu.window, dark);
+                        gpu.last_chrome_dark = Some(dark);
+                    }
+                    gpu.window.request_redraw();
+                }
+            }
+            SettingsCommand::SelectTab(tab) => {
+                self.panel.active_tab = tab;
                 if let Some(gpu) = &self.gpu {
                     gpu.window.request_redraw();
                 }
@@ -231,6 +345,14 @@ impl ApplicationHandler<SettingsCommand> for SettingsApp {
                 let full_output = gpu.egui_ctx.run(raw_input, |ctx| {
                     self.panel.draw_ui(ctx);
                 });
+
+                // Keep the native Win11 title bar synced whenever the user switches Light/Dark/Auto.
+                let dark = self.panel.effective_dark();
+                if gpu.last_chrome_dark != Some(dark) {
+                    apply_win11_window_chrome(&gpu.window, dark);
+                    gpu.last_chrome_dark = Some(dark);
+                }
+
                 let repaint_delay = full_output
                     .viewport_output
                     .get(&egui::ViewportId::ROOT)
@@ -275,6 +397,7 @@ impl ApplicationHandler<SettingsCommand> for SettingsApp {
                     &tris,
                     &screen_desc,
                 );
+                let clear = backdrop_clear_color(dark, gpu.surface_config.format.is_srgb());
                 {
                     let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("settings-pass"),
@@ -282,7 +405,7 @@ impl ApplicationHandler<SettingsCommand> for SettingsApp {
                             view: &view,
                             resolve_target: None,
                             ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                load: wgpu::LoadOp::Clear(clear),
                                 store: wgpu::StoreOp::Store,
                             },
                         })],
