@@ -515,10 +515,11 @@ fn handle_display_change() -> bool {
     let phys_w = unsafe { GetSystemMetrics(SM_CXSCREEN).max(640) as u32 };
     let phys_h = unsafe { GetSystemMetrics(SM_CYSCREEN).max(480) as u32 };
     with_rt(|rt| {
-        rt.controller.poll_os_state();
+        let _ = rt.controller.poll_os_state();
         rt.dpi_scale = rt.controller.os.screen_metrics().dpi_scale.max(1.0);
         rt.controller.atlas.set_text_scale(rt.dpi_scale);
         let _ = rt.renderer.resize(phys_w, phys_h);
+        rt.renderer.invalidate_frame();
         rt.needs_render = true;
         rt.controller.apply_os_policies();
     })
@@ -809,8 +810,9 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         WM_TIMER => {
             if wparam.0 == OS_POLL_TIMER_ID {
                 with_rt(|rt| {
-                    rt.controller.poll_os_state();
-                    rt.needs_render = true;
+                    if rt.controller.poll_os_state() {
+                        rt.needs_render = true;
+                    }
                 });
             }
             LRESULT(0)

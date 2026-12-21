@@ -328,6 +328,43 @@ pub struct DockScene {
     pub modal_backdrop: bool,
 }
 
+/// Visual signature of a presented Dock frame, used to skip redundant GPU renders and readbacks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrameSignature {
+    pub pill_uniform: GlassPillUniform,
+    pub sprites: Vec<SpriteInstance>,
+    pub thumbnail_sprites: Vec<(u64, SpriteInstance)>,
+}
+
+impl FrameSignature {
+    pub fn from_scene(scene: &DockScene) -> Self {
+        Self {
+            pill_uniform: scene.pill_uniform,
+            sprites: scene.sprites.clone(),
+            thumbnail_sprites: scene.thumbnail_sprites.clone(),
+        }
+    }
+}
+
+/// Returns `true` when `scene` would produce an identical GPU frame to `prev`, allowing the
+/// renderer to skip encoding, readback, DIB copy, and `UpdateLayeredWindow`.
+pub fn frame_unchanged(
+    prev: Option<&FrameSignature>,
+    scene: &DockScene,
+    atlas_dirty: bool,
+    thumbs_dirty: bool,
+) -> bool {
+    if atlas_dirty || thumbs_dirty {
+        return false;
+    }
+    let Some(prev) = prev else {
+        return false;
+    };
+    prev.pill_uniform == scene.pill_uniform
+        && prev.sprites == scene.sprites
+        && prev.thumbnail_sprites == scene.thumbnail_sprites
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextAlign {
     Left,
@@ -1923,5 +1960,54 @@ mod tests {
             assert!((top_margin - bottom_margin).abs() < 1e-3);
             assert!((left_margin - top_margin).abs() < 1e-3);
         }
+    }
+
+    #[test]
+    fn frame_unchanged_skips_identical_frames_and_detects_visual_diffs() {
+        let state = DockState::new(DockConfig::default(), 1920.0, 1080.0);
+        let layout = state.compute_layout();
+        let mut atlas = TextureAtlas::new(512, 512);
+        let mut status_content = sample_status_content();
+        let status = StatusBarScene::build(1920.0, 8.0, status_content.clone(), &atlas, None);
+        let scene = build_dock_scene(&state, &layout, &mut atlas, Some(&status));
+        let sig = FrameSignature::from_scene(&scene);
+
+        // No previous frame -> must draw.
+        assert!(!frame_unchanged(None, &scene, false, false));
+        // Identical scene with clean atlas and thumbnails -> skip.
+        assert!(frame_unchanged(Some(&sig), &scene, false, false));
+        // Dirty atlas or dirty thumbnails -> must draw.
+        assert!(!frame_unchanged(Some(&sig), &scene, true, false));
+        assert!(!frame_unchanged(Some(&sig), &scene, false, true));
+
+        // Sprite moved by 1 px -> must draw.
+        let mut moved = scene.clone();
+        moved.sprites[0].rect[0] += 1.0;
+        assert!(!frame_unchanged(Some(&sig), &moved, false, false));
+
+        // Pill uniform changed -> must draw.
+        let mut pill_changed = scene.clone();
+        pill_changed.pill_uniform.corner_radius += 1.0;
+        assert!(!frame_unchanged(Some(&sig), &pill_changed, false, false));
+
+        // Clock text flipped to the next minute -> sprite UV/rect changes -> must draw.
+        atlas.mark_uploaded();
+        status_content.clock_text = "Dom 20 dez 15:46".into();
+        let next_status = StatusBarScene::build(1920.0, 8.0, status_content, &atlas, None);
+        let next_scene = build_dock_scene(&state, &layout, &mut atlas, Some(&next_status));
+        assert!(!frame_unchanged(Some(&sig), &next_scene, false, false));
+
+        // New thumbnail sprite -> must draw.
+        let mut with_thumb = scene.clone();
+        with_thumb.thumbnail_sprites.push((
+            77,
+            SpriteInstance {
+                rect: [10.0, 10.0, 160.0, 90.0],
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                color: [1.0; 4],
+                params: [8.0, 0.0, 0.0, 0.0],
+            },
+        ));
+        assert!(!frame_unchanged(Some(&sig), &with_thumb, false, false));
     }
 }

@@ -1,7 +1,9 @@
 #![cfg(windows)]
 
 use crate::atlas::TextureAtlas;
-use crate::scene::{DockScene, GlassPillUniform, ScreenUniform, SpriteInstance};
+use crate::scene::{
+    frame_unchanged, DockScene, FrameSignature, GlassPillUniform, ScreenUniform, SpriteInstance,
+};
 use crate::shaders::{GLASS_PILL_WGSL, SPRITE_WGSL};
 use bytemuck::cast_slice;
 use std::collections::{HashMap, HashSet};
@@ -298,6 +300,8 @@ pub struct GpuDockRenderer {
     thumb_instance_buf: wgpu::Buffer,
     thumb_instance_cap: usize,
     thumbnail_cache: WindowThumbnailCache,
+    last_presented: Option<FrameSignature>,
+    thumbs_dirty: bool,
 }
 
 fn create_offscreen_targets(
@@ -618,6 +622,8 @@ impl GpuDockRenderer {
             thumb_instance_buf,
             thumb_instance_cap: thumb_initial_cap,
             thumbnail_cache: WindowThumbnailCache::new(),
+            last_presented: None,
+            thumbs_dirty: false,
         };
         renderer.sync_atlas(atlas);
         Ok(renderer)
@@ -634,12 +640,24 @@ impl GpuDockRenderer {
             height,
             rgba,
         );
+        self.thumbs_dirty = true;
     }
 
     /// Removes GPU thumbnail textures for closed windows or entries unused for over 30s.
     pub fn prune_thumbnails(&mut self, live_hwnds: &HashSet<u64>) -> Vec<u64> {
-        self.thumbnail_cache
-            .prune(live_hwnds, Duration::from_secs(30))
+        let evicted = self
+            .thumbnail_cache
+            .prune(live_hwnds, Duration::from_secs(30));
+        if !evicted.is_empty() {
+            self.thumbs_dirty = true;
+        }
+        evicted
+    }
+
+    /// Forces the next `render` call to present even if the scene signature looks identical
+    /// (e.g. after a display or DPI change).
+    pub fn invalidate_frame(&mut self) {
+        self.last_presented = None;
     }
 
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), RenderError> {
@@ -654,6 +672,7 @@ impl GpuDockRenderer {
         self.target_texture = tex;
         self.target_view = view;
         self.readback_buf = buf;
+        self.last_presented = None;
         Ok(())
     }
 
@@ -685,6 +704,15 @@ impl GpuDockRenderer {
 
     /// Renders `scene` on the GPU and presents per-pixel alpha via `UpdateLayeredWindow`.
     pub fn render(&mut self, scene: &DockScene, atlas: &mut TextureAtlas) -> Result<(), RenderError> {
+        if frame_unchanged(
+            self.last_presented.as_ref(),
+            scene,
+            atlas.is_dirty(),
+            self.thumbs_dirty,
+        ) {
+            return Ok(());
+        }
+
         self.sync_atlas(atlas);
 
         self.queue
@@ -826,6 +854,9 @@ impl GpuDockRenderer {
         }
         self.readback_buf.unmap();
 
-        self.layered.present_to_hwnd(self.hwnd)
+        self.layered.present_to_hwnd(self.hwnd)?;
+        self.last_presented = Some(FrameSignature::from_scene(scene));
+        self.thumbs_dirty = false;
+        Ok(())
     }
 }

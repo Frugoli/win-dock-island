@@ -128,6 +128,8 @@ pub struct DockController {
     pub active_window_hwnds: HashSet<u64>,
     /// Most-recently-activated windows first (multi-window click & cycling).
     mru: Vec<u64>,
+    /// Last local minute rendered on the status clock (Unix timestamp / 60).
+    last_clock_minute: Option<i64>,
     save_pending: Option<f32>,
     applied_autostart: Option<bool>,
     applied_corner_rounding: Option<bool>,
@@ -205,6 +207,7 @@ impl DockController {
             cached_thumbnail_hwnds: HashSet::new(),
             active_window_hwnds: HashSet::new(),
             mru: Vec::new(),
+            last_clock_minute: None,
             save_pending: None,
             applied_autostart: None,
             applied_corner_rounding: None,
@@ -365,7 +368,22 @@ impl DockController {
     // ------------------------------------------------------------------------------------
 
     /// Refreshes open windows, Windows 11 dark/light theme, recycle bin, icons, and power/tray status.
-    pub fn poll_os_state(&mut self) {
+    /// Returns `true` when any visually relevant OS state changed and a redraw is warranted.
+    pub fn poll_os_state(&mut self) -> bool {
+        let prev_screen = (
+            self.state.screen_width,
+            self.state.screen_height,
+            self.state.system_is_dark,
+        );
+        let prev_rb = self.state.recycle_bin.clone();
+        let prev_status = (
+            self.status_bar.power,
+            self.status_bar.network,
+            self.status_bar.volume,
+        );
+        let prev_items = self.state.items.clone();
+        let prev_atlas_dirty = self.atlas.is_dirty();
+
         let metrics = self.os.screen_metrics();
         self.state.screen_width = metrics.width;
         self.state.screen_height = metrics.height;
@@ -380,6 +398,31 @@ impl DockController {
         }
         self.status_bar.refresh_os(self.os.as_ref());
         self.ensure_item_icons_loaded();
+
+        let clock_changed = self.state.config.show_status_pill
+            && self.last_clock_minute != Some(Local::now().timestamp().div_euclid(60));
+        let screen_changed = prev_screen
+            != (
+                self.state.screen_width,
+                self.state.screen_height,
+                self.state.system_is_dark,
+            );
+        let rb_changed = prev_rb != self.state.recycle_bin;
+        let status_changed = prev_status
+            != (
+                self.status_bar.power,
+                self.status_bar.network,
+                self.status_bar.volume,
+            );
+        let items_changed = prev_items != self.state.items;
+        let atlas_became_dirty = !prev_atlas_dirty && self.atlas.is_dirty();
+
+        clock_changed
+            || screen_changed
+            || rb_changed
+            || status_changed
+            || items_changed
+            || atlas_became_dirty
     }
 
     /// Re-enumerates top-level windows (cheap; also driven by shell hook events).
@@ -1473,15 +1516,18 @@ impl DockController {
         self.refresh_preview_thumbnails_if_needed();
         let layout = self.state.compute_layout();
         let status_bar = if self.state.config.show_status_pill {
+            let now = Local::now();
+            self.last_clock_minute = Some(now.timestamp().div_euclid(60));
             Some(self.status_bar.build_scene(
                 self.state.screen_width,
                 self.state.config.window_gap,
-                Local::now(),
+                now,
                 self.state.config.clock_24h,
                 &self.atlas,
                 self.state.cursor_pos,
             ))
         } else {
+            self.last_clock_minute = None;
             None
         };
         let scene = build_dock_scene_with_thumbnails(
