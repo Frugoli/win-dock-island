@@ -2,20 +2,23 @@
 
 use crate::atlas::TextureAtlas;
 use crate::scene::{
-    frame_unchanged, DockScene, FrameSignature, GlassPillUniform, ScreenUniform, SpriteInstance,
+    aligned_bytes_per_row, compute_dirty_rect, copy_padded_bgra_subrect, frame_unchanged,
+    DirtyRect, DockScene, FrameSignature, GlassPillUniform, ScreenUniform, SpriteInstance,
 };
 use crate::shaders::{GLASS_PILL_WGSL, SPRITE_WGSL};
 use bytemuck::cast_slice;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use windows::Win32::Foundation::{HWND, POINT, SIZE};
+use windows::Win32::Foundation::{HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
     AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
     HDC, HGDIOBJ,
 };
-use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
+use windows::Win32::UI::WindowsAndMessaging::{
+    UpdateLayeredWindow, UpdateLayeredWindowIndirect, ULW_ALPHA, UPDATELAYEREDWINDOWINFO,
+};
 
 #[derive(Debug, Error)]
 pub enum RenderError {
@@ -92,7 +95,7 @@ impl LayeredBackbuffer {
         unsafe { std::slice::from_raw_parts_mut(self.bits, len) }
     }
 
-    fn present_to_hwnd(&self, hwnd: HWND) -> Result<(), RenderError> {
+    fn present_to_hwnd(&self, hwnd: HWND, dirty: Option<DirtyRect>) -> Result<(), RenderError> {
         let pt_dst = POINT { x: 0, y: 0 };
         let pt_src = POINT { x: 0, y: 0 };
         let size = SIZE {
@@ -105,6 +108,29 @@ impl LayeredBackbuffer {
             SourceConstantAlpha: 255,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
+        if let Some(d) = dirty {
+            let dirty_rc = RECT {
+                left: d.x as i32,
+                top: d.y as i32,
+                right: (d.x.saturating_add(d.width)).min(self.width) as i32,
+                bottom: (d.y.saturating_add(d.height)).min(self.height) as i32,
+            };
+            let info = UPDATELAYEREDWINDOWINFO {
+                cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+                hdcDst: HDC::default(),
+                pptDst: &pt_dst,
+                psize: &size,
+                hdcSrc: self.mem_dc,
+                pptSrc: &pt_src,
+                crKey: windows::Win32::Foundation::COLORREF(0),
+                pblend: &blend,
+                dwFlags: ULW_ALPHA,
+                prcDirty: &dirty_rc,
+            };
+            if unsafe { UpdateLayeredWindowIndirect(hwnd, &info) }.as_bool() {
+                return Ok(());
+            }
+        }
         unsafe {
             UpdateLayeredWindow(
                 hwnd,
@@ -278,7 +304,6 @@ pub struct GpuDockRenderer {
     hwnd: HWND,
     width: u32,
     height: u32,
-    padded_bytes_per_row: u32,
     device: wgpu::Device,
     queue: wgpu::Queue,
     target_texture: wgpu::Texture,
@@ -301,6 +326,7 @@ pub struct GpuDockRenderer {
     thumb_instance_cap: usize,
     thumbnail_cache: WindowThumbnailCache,
     last_presented: Option<FrameSignature>,
+    has_presented_full: bool,
     thumbs_dirty: bool,
 }
 
@@ -308,7 +334,7 @@ fn create_offscreen_targets(
     device: &wgpu::Device,
     width: u32,
     height: u32,
-) -> (wgpu::Texture, wgpu::TextureView, wgpu::Buffer, u32) {
+) -> (wgpu::Texture, wgpu::TextureView, wgpu::Buffer) {
     let format = wgpu::TextureFormat::Bgra8Unorm;
     let target_texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("dock-offscreen-bgra"),
@@ -325,14 +351,14 @@ fn create_offscreen_targets(
         view_formats: &[],
     });
     let target_view = target_texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let padded_bytes_per_row = crate::scene::aligned_bytes_per_row(width);
+    let padded_bytes_per_row = aligned_bytes_per_row(width);
     let readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("dock-readback-buf"),
         size: (padded_bytes_per_row as u64) * (height as u64),
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
-    (target_texture, target_view, readback_buf, padded_bytes_per_row)
+    (target_texture, target_view, readback_buf)
 }
 
 fn request_adapter_for_backend(backends: wgpu::Backends) -> Option<wgpu::Adapter> {
@@ -381,7 +407,7 @@ impl GpuDockRenderer {
         .map_err(|e| RenderError::Device(e.to_string()))?;
 
         let format = wgpu::TextureFormat::Bgra8Unorm;
-        let (target_texture, target_view, readback_buf, padded_bytes_per_row) =
+        let (target_texture, target_view, readback_buf) =
             create_offscreen_targets(&device, width, height);
         let layered = LayeredBackbuffer::new(width, height)?;
 
@@ -600,7 +626,6 @@ impl GpuDockRenderer {
             hwnd,
             width,
             height,
-            padded_bytes_per_row,
             device,
             queue,
             target_texture,
@@ -623,6 +648,7 @@ impl GpuDockRenderer {
             thumb_instance_cap: thumb_initial_cap,
             thumbnail_cache: WindowThumbnailCache::new(),
             last_presented: None,
+            has_presented_full: false,
             thumbs_dirty: false,
         };
         renderer.sync_atlas(atlas);
@@ -658,21 +684,22 @@ impl GpuDockRenderer {
     /// (e.g. after a display or DPI change).
     pub fn invalidate_frame(&mut self) {
         self.last_presented = None;
+        self.has_presented_full = false;
     }
 
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), RenderError> {
         if width == 0 || height == 0 || (width == self.width && height == self.height) {
             return Ok(());
         }
-        let (tex, view, buf, padded) = create_offscreen_targets(&self.device, width, height);
+        let (tex, view, buf) = create_offscreen_targets(&self.device, width, height);
         self.layered = LayeredBackbuffer::new(width, height)?;
         self.width = width;
         self.height = height;
-        self.padded_bytes_per_row = padded;
         self.target_texture = tex;
         self.target_view = view;
         self.readback_buf = buf;
         self.last_presented = None;
+        self.has_presented_full = false;
         Ok(())
     }
 
@@ -702,16 +729,31 @@ impl GpuDockRenderer {
         atlas.mark_uploaded();
     }
 
-    /// Renders `scene` on the GPU and presents per-pixel alpha via `UpdateLayeredWindow`.
+    /// Renders `scene` on the GPU and presents per-pixel alpha via `UpdateLayeredWindowIndirect`
+    /// (copying and presenting only the dirty bounding rectangle whenever possible).
     pub fn render(&mut self, scene: &DockScene, atlas: &mut TextureAtlas) -> Result<(), RenderError> {
+        let atlas_dirty = atlas.is_dirty();
         if frame_unchanged(
             self.last_presented.as_ref(),
             scene,
-            atlas.is_dirty(),
+            atlas_dirty,
             self.thumbs_dirty,
         ) {
             return Ok(());
         }
+
+        let dirty = if self.has_presented_full {
+            compute_dirty_rect(
+                self.last_presented.as_ref(),
+                scene,
+                atlas_dirty,
+                self.thumbs_dirty,
+                self.width,
+                self.height,
+            )
+        } else {
+            DirtyRect::full(self.width, self.height)
+        };
 
         self.sync_atlas(atlas);
 
@@ -783,6 +825,7 @@ impl GpuDockRenderer {
                 timestamp_writes: None,
             });
 
+            pass.set_scissor_rect(dirty.x, dirty.y, dirty.width, dirty.height);
             pass.set_pipeline(&self.glass_pipeline);
             pass.set_bind_group(0, &self.glass_bind_group, &[]);
             pass.draw(0..3, 0..1);
@@ -808,31 +851,38 @@ impl GpuDockRenderer {
             }
         }
 
+        let sub_padded_bpr = aligned_bytes_per_row(dirty.width);
+        let copy_bytes = (sub_padded_bpr as u64) * (dirty.height as u64);
+
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.target_texture,
                 mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
+                origin: wgpu::Origin3d {
+                    x: dirty.x,
+                    y: dirty.y,
+                    z: 0,
+                },
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
                 buffer: &self.readback_buf,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(self.padded_bytes_per_row),
-                    rows_per_image: Some(self.height),
+                    bytes_per_row: Some(sub_padded_bpr),
+                    rows_per_image: Some(dirty.height),
                 },
             },
             wgpu::Extent3d {
-                width: self.width,
-                height: self.height,
+                width: dirty.width,
+                height: dirty.height,
                 depth_or_array_layers: 1,
             },
         );
 
         self.queue.submit(std::iter::once(encoder.finish()));
 
-        let slice = self.readback_buf.slice(..);
+        let slice = self.readback_buf.slice(..copy_bytes);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
@@ -844,18 +894,35 @@ impl GpuDockRenderer {
 
         {
             let mapped = slice.get_mapped_range();
-            crate::scene::copy_padded_bgra_rows(
-                &mapped,
-                self.layered.as_mut_slice(),
-                self.width,
-                self.height,
-                self.padded_bytes_per_row,
-            );
+            if dirty.is_full(self.width, self.height) {
+                crate::scene::copy_padded_bgra_rows(
+                    &mapped,
+                    self.layered.as_mut_slice(),
+                    self.width,
+                    self.height,
+                    sub_padded_bpr,
+                );
+            } else {
+                copy_padded_bgra_subrect(
+                    &mapped,
+                    self.layered.as_mut_slice(),
+                    self.width,
+                    self.height,
+                    dirty,
+                    sub_padded_bpr,
+                );
+            }
         }
         self.readback_buf.unmap();
 
-        self.layered.present_to_hwnd(self.hwnd)?;
+        let present_dirty = if self.has_presented_full && !dirty.is_full(self.width, self.height) {
+            Some(dirty)
+        } else {
+            None
+        };
+        self.layered.present_to_hwnd(self.hwnd, present_dirty)?;
         self.last_presented = Some(FrameSignature::from_scene(scene));
+        self.has_presented_full = true;
         self.thumbs_dirty = false;
         Ok(())
     }

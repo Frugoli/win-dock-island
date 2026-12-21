@@ -12,9 +12,10 @@ pub use atlas::{AtlasRegion, TextRegion, TextWeight, TextureAtlas};
 pub use icons::{generic_file_icon, system_button_icon};
 pub use palette::GlassPalette;
 pub use scene::{
-    build_dock_scene, build_dock_scene_with_thumbnails, file_icon_key, frame_unchanged,
-    place_popup, BatteryIndicator, ContextMenuLayout, DockScene, FrameSignature, GlassPillUniform,
-    MenuHit, MenuRowLayout, ScreenUniform, SpriteInstance, StackCardLayout, StackPopupLayout,
+    build_dock_scene, build_dock_scene_with_thumbnails, compute_dirty_rect,
+    copy_padded_bgra_subrect, file_icon_key, frame_unchanged, place_popup, BatteryIndicator,
+    ContextMenuLayout, DirtyRect, DockScene, FrameSignature, GlassPillUniform, MenuHit,
+    MenuRowLayout, ScreenUniform, SpriteInstance, StackCardLayout, StackPopupLayout,
     StatusBarContent, StatusBarScene, StatusItem, StatusItemKind, SubmenuLayout, WindowPreviewCard,
     WindowPreviewPopup, MENU_FONT_PX,
 };
