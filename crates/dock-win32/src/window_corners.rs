@@ -407,6 +407,7 @@ mod win {
         "WorkerW",
         "Shell_TrayWnd",
         "Shell_SecondaryTrayWnd",
+        "ControlCenterWindow",
         "Windows.UI.Core.CoreWindow",
         "XamlExplorerHostIslandWindow",
         "TopLevelWindowForOverflowXamlIsland",

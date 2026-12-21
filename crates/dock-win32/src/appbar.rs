@@ -82,6 +82,9 @@ static HWNDS: [AtomicIsize; 4] = [const { AtomicIsize::new(0) }; 4];
 static THICKNESS: [AtomicI32; 4] = [const { AtomicI32::new(0) }; 4];
 static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 static TASKBAR_HIDDEN_BY_US: AtomicBool = AtomicBool::new(false);
+/// Whether `ABS_AUTOHIDE` was actually applied to `Shell_TrayWnd` (may be `false` during an
+/// early logon launch before Explorer creates the taskbar).
+static TASKBAR_AUTOHIDE_APPLIED: AtomicBool = AtomicBool::new(false);
 static TASKBAR_CREATED_MSG: AtomicI32 = AtomicI32::new(0);
 /// `EVENT_OBJECT_SHOW` hook of [`install_taskbar_watch`] (0 = none).
 static TASKBAR_WATCH: AtomicIsize = AtomicIsize::new(0);
@@ -183,7 +186,7 @@ unsafe extern "system" fn appbar_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-fn on_explorer_restarted() {
+pub fn on_explorer_restarted() {
     for edge in Edge::ALL {
         let raw = HWNDS[edge.index()].load(Ordering::SeqCst);
         if raw != 0 {
@@ -196,8 +199,17 @@ fn on_explorer_restarted() {
         }
     }
     if TASKBAR_HIDDEN_BY_US.load(Ordering::SeqCst) {
-        TASKBAR_HIDDEN_BY_US.store(false, Ordering::SeqCst);
+        TASKBAR_AUTOHIDE_APPLIED.store(false, Ordering::SeqCst);
         hide_native_taskbar();
+    }
+}
+
+/// Whether `Shell_TrayWnd` currently exists (Explorer's shell is up).
+pub fn is_taskbar_present() -> bool {
+    unsafe {
+        FindWindowW(w!("Shell_TrayWnd"), None)
+            .map(|h| !h.0.is_null())
+            .unwrap_or(false)
     }
 }
 
@@ -414,6 +426,9 @@ pub fn hide_native_taskbar() {
         if current & ABS_AUTOHIDE == 0 {
             set_taskbar_state(current | ABS_AUTOHIDE);
         }
+        TASKBAR_AUTOHIDE_APPLIED.store(true, Ordering::SeqCst);
+    } else {
+        TASKBAR_AUTOHIDE_APPLIED.store(false, Ordering::SeqCst);
     }
     for_each_taskbar(|h| unsafe {
         let _ = ShowWindow(h, SW_HIDE);
@@ -424,6 +439,7 @@ pub fn hide_native_taskbar() {
 /// Shows the native taskbar again and restores its original auto-hide setting.
 pub fn show_native_taskbar() {
     TASKBAR_HIDDEN_BY_US.store(false, Ordering::SeqCst);
+    TASKBAR_AUTOHIDE_APPLIED.store(false, Ordering::SeqCst);
     if let Some(original) = saved_taskbar_state() {
         set_taskbar_state(original);
         clear_saved_taskbar_state();
@@ -505,10 +521,16 @@ pub fn uninstall_taskbar_watch() {
 }
 
 /// The poll's backstop for [`install_taskbar_watch`]: hides again any native taskbar that is
-/// visible while the Dock replaces it. Returns whether one was.
+/// visible while the Dock replaces it, and completes `ABS_AUTOHIDE` setup if `Shell_TrayWnd`
+/// only appeared after an early logon launch. Returns whether a taskbar was caught.
 pub fn enforce_taskbar_hidden() -> bool {
     if !TASKBAR_HIDDEN_BY_US.load(Ordering::SeqCst) {
         return false;
+    }
+    if !TASKBAR_AUTOHIDE_APPLIED.load(Ordering::SeqCst) && is_taskbar_present() {
+        tracing::info!("Explorer taskbar appeared after early startup: hiding now");
+        hide_native_taskbar();
+        return true;
     }
     let mut found = false;
     for_each_taskbar(|h| unsafe {

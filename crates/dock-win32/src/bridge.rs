@@ -1,7 +1,8 @@
 use crate::error::OsResult;
 use crate::types::{
-    NetworkStatus, PowerStatus, RgbaImage, ScreenMetrics, StatusFlyout, StatusFlyoutAnchor,
-    TrayIconInfo, VolumeStatus, WindowsShortcut,
+    AudioOutputDevice, NetworkDetails, NetworkStatus, PowerDetails, PowerPlan, PowerStatus,
+    RgbaImage, ScreenMetrics, StatusFlyout, StatusFlyoutAnchor, TrayIconInfo, VolumeStatus,
+    WifiNetwork, WindowsShortcut,
 };
 use dock_core::{
     JumpList, RecycleBinStatus, ShellCommand, StackEntry, StackSortBy, WindowCommand, WindowInfo,
@@ -80,6 +81,56 @@ pub trait OsBridge: Send + Sync {
     /// [`Self::query_network_status`].
     fn query_volume_status(&self) -> Option<VolumeStatus> {
         None
+    }
+    /// Sets master playback volume (`0..=100`) and unmutes when `percent > 0`.
+    fn set_volume_percent(&self, _percent: u8) -> OsResult<()> {
+        Ok(())
+    }
+    /// Sets master playback mute state.
+    fn set_volume_muted(&self, _muted: bool) -> OsResult<()> {
+        Ok(())
+    }
+    /// Active audio playback devices (speakers, headphones, HDMI, ...).
+    fn list_audio_outputs(&self) -> Vec<AudioOutputDevice> {
+        Vec::new()
+    }
+    /// Switches the Windows default audio output device.
+    fn set_default_audio_output(&self, _device_id: &str) -> OsResult<()> {
+        Ok(())
+    }
+    /// Detailed network state + visible Wi-Fi networks (optionally triggers a background scan).
+    fn query_network_details(&self, _trigger_scan: bool) -> NetworkDetails {
+        NetworkDetails {
+            status: self.query_network_status(),
+            ..NetworkDetails::default()
+        }
+    }
+    /// Connects to a Wi-Fi network using its saved Windows profile (or opens Wi-Fi settings).
+    fn connect_wifi(&self, _ssid: &str) -> OsResult<()> {
+        Ok(())
+    }
+    /// Disconnects the active Wi-Fi interface.
+    fn disconnect_wifi(&self) -> OsResult<()> {
+        Ok(())
+    }
+    /// Battery status, estimated remaining time, and Windows power plans.
+    fn query_power_details(&self) -> PowerDetails {
+        PowerDetails {
+            status: self.query_power_status(),
+            ..PowerDetails::default()
+        }
+    }
+    /// Switches the active Windows power plan.
+    fn set_power_plan(&self, _plan_id: &str) -> OsResult<()> {
+        Ok(())
+    }
+    /// Opens a Windows URI such as `ms-settings:sound` or `ms-settings:network-wifi`.
+    fn open_uri(&self, uri: &str) -> OsResult<()> {
+        self.launch_command(uri, "", false)
+    }
+    /// Opens the Windows 11 Project / Display projection overlay (`Win+P`).
+    fn trigger_project_menu(&self) -> OsResult<()> {
+        Ok(())
     }
     fn list_tray_icons(&self) -> Vec<TrayIconInfo>;
     fn invoke_tray_icon(&self, id: &str, secondary_click: bool) -> OsResult<()>;
@@ -220,6 +271,13 @@ impl TaskbarGuard {
 
     pub fn is_taskbar_hidden(&self) -> bool {
         self.taskbar_hidden
+    }
+
+    /// Drops the cached work-area inset so the next [`Self::apply`] re-registers AppBar
+    /// reservations with Explorer (e.g. after `TaskbarCreated` or early-logon shell startup).
+    pub fn invalidate_work_area_cache(&mut self) {
+        self.work_area_applied = false;
+        self.last_inset = None;
     }
 
     pub fn restore_now(&mut self) {
@@ -386,6 +444,15 @@ pub struct MockOsState {
     pub power: PowerStatus,
     pub network: NetworkStatus,
     pub volume: Option<VolumeStatus>,
+    pub audio_outputs: Vec<AudioOutputDevice>,
+    pub wifi_networks: Vec<WifiNetwork>,
+    pub has_wifi_adapter: bool,
+    pub active_network_name: Option<String>,
+    pub power_plans: Vec<PowerPlan>,
+    pub battery_remaining_secs: Option<u32>,
+    pub connected_wifi_ssids: Vec<String>,
+    pub wifi_disconnects: usize,
+    pub project_menu_triggers: usize,
     pub tray_icons: Vec<TrayIconInfo>,
     pub launched_apps: Vec<(String, Vec<String>)>,
     pub explorer_revealed: Vec<String>,
@@ -437,6 +504,54 @@ impl MockOsBridge {
                     percent: 72,
                     muted: false,
                 }),
+                audio_outputs: vec![
+                    AudioOutputDevice {
+                        id: "out:speakers".into(),
+                        name: "Alto-falantes (Realtek)".into(),
+                        is_default: true,
+                    },
+                    AudioOutputDevice {
+                        id: "out:headset".into(),
+                        name: "Headset USB".into(),
+                        is_default: false,
+                    },
+                ],
+                has_wifi_adapter: true,
+                active_network_name: Some("Casa_5G".into()),
+                wifi_networks: vec![
+                    WifiNetwork {
+                        ssid: "Casa_5G".into(),
+                        signal_percent: 80,
+                        secured: true,
+                        connected: true,
+                        has_profile: true,
+                    },
+                    WifiNetwork {
+                        ssid: "Escritorio".into(),
+                        signal_percent: 62,
+                        secured: true,
+                        connected: false,
+                        has_profile: true,
+                    },
+                ],
+                power_plans: vec![
+                    PowerPlan {
+                        id: "plan:balanced".into(),
+                        name: "Equilibrado".into(),
+                        active: true,
+                    },
+                    PowerPlan {
+                        id: "plan:saver".into(),
+                        name: "Economia de energia".into(),
+                        active: false,
+                    },
+                    PowerPlan {
+                        id: "plan:high".into(),
+                        name: "Alto desempenho".into(),
+                        active: false,
+                    },
+                ],
+                battery_remaining_secs: Some(3 * 3600 + 25 * 60),
                 tray_icons: vec![
                     TrayIconInfo {
                         id: "tray:wifi".into(),
@@ -619,6 +734,93 @@ impl OsBridge for MockOsBridge {
 
     fn query_volume_status(&self) -> Option<VolumeStatus> {
         self.state.lock().volume
+    }
+
+    fn set_volume_percent(&self, percent: u8) -> OsResult<()> {
+        let mut s = self.state.lock();
+        let pct = percent.min(100);
+        s.volume = Some(VolumeStatus {
+            percent: pct,
+            muted: if pct > 0 { false } else { s.volume.is_some_and(|v| v.muted) },
+        });
+        Ok(())
+    }
+
+    fn set_volume_muted(&self, muted: bool) -> OsResult<()> {
+        let mut s = self.state.lock();
+        let pct = s.volume.map(|v| v.percent).unwrap_or(50);
+        s.volume = Some(VolumeStatus { percent: pct, muted });
+        Ok(())
+    }
+
+    fn list_audio_outputs(&self) -> Vec<AudioOutputDevice> {
+        self.state.lock().audio_outputs.clone()
+    }
+
+    fn set_default_audio_output(&self, device_id: &str) -> OsResult<()> {
+        let mut s = self.state.lock();
+        for d in &mut s.audio_outputs {
+            d.is_default = d.id == device_id;
+        }
+        Ok(())
+    }
+
+    fn query_network_details(&self, _trigger_scan: bool) -> NetworkDetails {
+        let s = self.state.lock();
+        NetworkDetails {
+            status: s.network,
+            active_name: s.active_network_name.clone(),
+            has_wifi_adapter: s.has_wifi_adapter,
+            wifi_networks: s.wifi_networks.clone(),
+        }
+    }
+
+    fn connect_wifi(&self, ssid: &str) -> OsResult<()> {
+        let mut s = self.state.lock();
+        s.connected_wifi_ssids.push(ssid.to_string());
+        s.active_network_name = Some(ssid.to_string());
+        let mut sig = 80;
+        for net in &mut s.wifi_networks {
+            net.connected = net.ssid == ssid;
+            if net.connected {
+                sig = net.signal_percent;
+            }
+        }
+        s.network = NetworkStatus::Wifi { signal_percent: sig };
+        Ok(())
+    }
+
+    fn disconnect_wifi(&self) -> OsResult<()> {
+        let mut s = self.state.lock();
+        s.wifi_disconnects += 1;
+        s.active_network_name = None;
+        for net in &mut s.wifi_networks {
+            net.connected = false;
+        }
+        s.network = NetworkStatus::Disconnected;
+        Ok(())
+    }
+
+    fn query_power_details(&self) -> PowerDetails {
+        let s = self.state.lock();
+        PowerDetails {
+            status: s.power,
+            remaining_secs: s.battery_remaining_secs,
+            plans: s.power_plans.clone(),
+        }
+    }
+
+    fn set_power_plan(&self, plan_id: &str) -> OsResult<()> {
+        let mut s = self.state.lock();
+        for p in &mut s.power_plans {
+            p.active = p.id == plan_id;
+        }
+        Ok(())
+    }
+
+    fn trigger_project_menu(&self) -> OsResult<()> {
+        self.state.lock().project_menu_triggers += 1;
+        Ok(())
     }
 
     fn list_tray_icons(&self) -> Vec<TrayIconInfo> {

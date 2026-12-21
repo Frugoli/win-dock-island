@@ -33,8 +33,6 @@ use windows::Win32::System::Com::{
 const VOLUME_EVERY: Duration = Duration::from_secs(1);
 const NETWORK_EVERY: Duration = Duration::from_secs(3);
 const TICK: Duration = Duration::from_millis(250);
-/// How long the first query waits for the initial snapshot (so the icons never start blank).
-const FIRST_SNAPSHOT_WAIT: Duration = Duration::from_millis(400);
 /// VPN/virtual adapters lose to a physical one, like the underlying Wi-Fi icon on Windows 11.
 const VIRTUAL_METRIC_PENALTY: u64 = 100_000;
 
@@ -47,25 +45,29 @@ struct Snapshot {
 /// Owns the background thread; dropping it stops the thread at its next tick.
 pub struct IndicatorPoller {
     snapshot: Arc<Mutex<Snapshot>>,
+    ready: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 }
 
 impl IndicatorPoller {
+    /// Spawns the background polling thread without blocking the caller so Dock startup never
+    /// stalls waiting for Core Audio or WLAN services on a cold Windows boot.
     pub fn start() -> Self {
         let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+        let ready = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
-        let (shared, flag) = (snapshot.clone(), stop.clone());
-        let spawned = std::thread::Builder::new()
+        let (shared, ready_flag, flag) = (snapshot.clone(), ready.clone(), stop.clone());
+        if let Err(err) = std::thread::Builder::new()
             .name("dock-indicators".into())
-            .spawn(move || run(shared, flag, ready_tx));
-        match spawned {
-            Ok(_) => {
-                let _ = ready_rx.recv_timeout(FIRST_SNAPSHOT_WAIT);
-            }
-            Err(err) => tracing::warn!("could not start the status indicators thread: {err}"),
+            .spawn(move || run(shared, ready_flag, flag))
+        {
+            tracing::warn!("could not start the status indicators thread: {err}");
         }
-        Self { snapshot, stop }
+        Self { snapshot, ready, stop }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
     }
 
     pub fn network(&self) -> NetworkStatus {
@@ -75,6 +77,12 @@ impl IndicatorPoller {
     pub fn volume(&self) -> Option<VolumeStatus> {
         self.snapshot.lock().volume
     }
+
+    /// Updates the cached volume immediately after a user slider/mute change so the top-bar
+    /// icon never waits for the 1 s background poll or briefly snaps back.
+    pub fn set_volume_snapshot(&self, volume: VolumeStatus) {
+        self.snapshot.lock().volume = Some(volume);
+    }
 }
 
 impl Drop for IndicatorPoller {
@@ -83,14 +91,13 @@ impl Drop for IndicatorPoller {
     }
 }
 
-fn run(shared: Arc<Mutex<Snapshot>>, stop: Arc<AtomicBool>, ready: std::sync::mpsc::SyncSender<()>) {
+fn run(shared: Arc<Mutex<Snapshot>>, ready: Arc<AtomicBool>, stop: Arc<AtomicBool>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     {
         let mut audio = AudioReader::default();
         let mut wlan = WlanReader::default();
-        let mut ready = Some(ready);
         let mut next_volume = Instant::now();
         let mut next_network = Instant::now();
         while !stop.load(Ordering::SeqCst) {
@@ -105,9 +112,7 @@ fn run(shared: Arc<Mutex<Snapshot>>, stop: Arc<AtomicBool>, ready: std::sync::mp
                 shared.lock().network = network;
                 next_network = now + NETWORK_EVERY;
             }
-            if let Some(tx) = ready.take() {
-                let _ = tx.send(());
-            }
+            ready.store(true, Ordering::Release);
             std::thread::sleep(TICK);
         }
         // COM objects and the WLAN handle are released before CoUninitialize.

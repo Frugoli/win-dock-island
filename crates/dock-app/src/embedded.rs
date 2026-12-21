@@ -16,9 +16,43 @@ use dock_win32::{
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+fn ready_signal() -> &'static (Mutex<bool>, Condvar) {
+    static READY: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
+    READY.get_or_init(|| (Mutex::new(false), Condvar::new()))
+}
+
+fn reset_ready() {
+    let (lock, _) = ready_signal();
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = false;
+}
+
+/// Signals that the Dock has rendered and shown its initial frame (or stopped trying).
+pub(crate) fn signal_ready() {
+    let (lock, cv) = ready_signal();
+    let mut ready = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if !*ready {
+        *ready = true;
+        cv.notify_all();
+    }
+}
+
+/// Waits up to `timeout` for the Dock to finish rendering its first frame (or fail/exit).
+/// Used by the host so WebView2 cold startup does not compete with Dock boot on Windows logon.
+pub fn wait_for_ready(timeout: Duration) -> bool {
+    let (lock, cv) = ready_signal();
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard {
+        return true;
+    }
+    let (guard, _) = cv
+        .wait_timeout_while(guard, timeout, |ready| !*ready)
+        .unwrap_or_else(|e| e.into_inner());
+    *guard
+}
 
 #[derive(Debug, Clone)]
 pub struct DockOptions {
@@ -70,8 +104,27 @@ fn run_dock(options: DockOptions) -> Result<(), String> {
         "outra Dock já está rodando (dock-win11.exe?). Feche-a e ligue a Dock de novo.".to_string()
     })?;
     let config = load_dock_config(&options.config_path, options.no_hide_taskbar);
+    // Hide the native taskbar as early as possible on startup (before icon extraction or GPU
+    // initialization). Only run crash-recovery restoration when the user chose to keep it visible.
+    #[cfg(windows)]
+    if config.hide_native_taskbar {
+        dock_win32::appbar::hide_native_taskbar();
+    } else {
+        dock_win32::appbar::recover_after_crash();
+    }
     let os = create_platform_bridge();
-    let mut controller = DockController::new(os, config, options.config_path, options.exe_path);
+    #[cfg(windows)]
+    let top_bar_requested = crate::win_runtime::top_bar_requested();
+    #[cfg(not(windows))]
+    let top_bar_requested = false;
+    let mut controller = DockController::new_with_options(
+        os,
+        config,
+        options.config_path,
+        options.exe_path,
+        top_bar_requested,
+        cfg!(windows),
+    );
     let (tx, rx) = settings_channel();
     controller.settings_tx = tx;
     controller.settings_rx = rx;
@@ -84,6 +137,7 @@ fn run_dock(options: DockOptions) -> Result<(), String> {
     {
         let _ = options.open_settings;
         let _ = controller.tick_and_build_scene(1.0 / 60.0);
+        signal_ready();
         tracing::info!(
             "Dock headless dry-run OK on non-Windows host ({} items rendered)",
             controller.state.items.len()
@@ -99,6 +153,7 @@ pub fn start(
     on_exit: impl FnOnce(DockExit) + Send + 'static,
 ) -> std::io::Result<DockHandle> {
     install_panic_guard();
+    reset_ready();
     let stopping = Arc::new(AtomicBool::new(false));
     let thread_stopping = stopping.clone();
     let thread = std::thread::Builder::new()
@@ -107,6 +162,8 @@ pub fn start(
             register_critical_thread();
             let result = catch_unwind(AssertUnwindSafe(|| run_dock(options)));
             unregister_critical_thread();
+            // Always wake any waiter in case the Dock failed or panicked before showing.
+            signal_ready();
             // Whatever the ending (startup error, panic): no hook left behind on this thread, no
             // window left zoomed. Both are no-ops after a clean stop.
             #[cfg(windows)]
@@ -280,6 +337,7 @@ mod tests {
         .unwrap();
         // Headless hosts run one frame and return: the Dock "quits" by itself.
         assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(DockExit::Quit));
+        assert!(wait_for_ready(Duration::from_secs(1)));
         assert!(handle.stop(Duration::from_secs(1)));
 
         let (tx, rx) = crossbeam_channel::bounded(1);

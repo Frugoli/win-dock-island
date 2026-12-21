@@ -1,9 +1,12 @@
 #[cfg(windows)]
 pub mod appbar;
-#[cfg(windows)]
+pub mod autostart;
+#[cfg(any(windows, test))]
 pub mod flyouts;
 #[cfg(windows)]
 pub mod indicators;
+#[cfg(windows)]
+pub mod status_actions;
 pub mod bridge;
 pub mod error;
 pub mod jumplist;
@@ -19,9 +22,9 @@ pub use bridge::{
 };
 pub use error::{OsError, OsResult};
 pub use types::{
-    IconCache, NetworkStatus, PowerStatus, RgbaImage, ScreenMetrics, StatusFlyout,
-    StatusFlyoutAnchor, TrayIconInfo, VolumeStatus, WindowsShortcut, STANDARD_ICON_CONTENT_FILL,
-    STANDARD_ICON_SIZE,
+    AudioOutputDevice, IconCache, NetworkDetails, NetworkStatus, PowerDetails, PowerPlan,
+    PowerStatus, RgbaImage, ScreenMetrics, StatusFlyout, StatusFlyoutAnchor, TrayIconInfo,
+    VolumeStatus, WifiNetwork, WindowsShortcut, STANDARD_ICON_CONTENT_FILL, STANDARD_ICON_SIZE,
 };
 
 use std::sync::Arc;

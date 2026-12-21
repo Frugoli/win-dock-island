@@ -24,6 +24,18 @@ pub enum StatusSymbol {
     BatteryOutline,
     /// Charging bolt drawn over the battery.
     Bolt,
+    /// macOS Control Center (two stacked toggle switches).
+    ControlCenter,
+    /// Small padlock for secured Wi-Fi networks.
+    Lock,
+    /// Bluetooth rune.
+    Bluetooth,
+    /// External display / projection monitor.
+    Display,
+    /// Crescent moon (Night Light).
+    Moon,
+    /// Notification bell.
+    Bell,
 }
 
 /// Opacity of the inactive Wi-Fi bars and of the "no connection" glyph.
@@ -45,6 +57,12 @@ impl StatusSymbol {
             StatusSymbol::Speaker { .. } | StatusSymbol::SpeakerMuted => (19.0, 14.0),
             StatusSymbol::BatteryOutline => (25.0, 12.0),
             StatusSymbol::Bolt => (7.0, 10.0),
+            StatusSymbol::ControlCenter => (16.0, 14.0),
+            StatusSymbol::Lock => (11.0, 13.0),
+            StatusSymbol::Bluetooth => (12.0, 15.0),
+            StatusSymbol::Display => (16.0, 14.0),
+            StatusSymbol::Moon => (14.0, 14.0),
+            StatusSymbol::Bell => (14.0, 14.0),
         }
     }
 
@@ -135,6 +153,49 @@ fn alpha_at(symbol: StatusSymbol, p: (f32, f32), scale: f32) -> f32 {
         StatusSymbol::Bolt => {
             let bolt = [(4.4, 0.4), (0.7, 5.6), (3.2, 5.6), (2.6, 9.6), (6.3, 4.3), (3.8, 4.3)];
             c(sd_polygon(p, &bolt) - 0.2)
+        }
+        StatusSymbol::ControlCenter => {
+            // Top switch: outline capsule + knob on the left.
+            let top_track = sd_box(p, (8.0, 3.8), (6.1, 2.3), 2.3).abs() - 0.55;
+            let top_knob = sd_circle(p, (4.3, 3.8), 1.6);
+            // Bottom switch: outline capsule + knob on the right.
+            let bot_track = sd_box(p, (8.0, 10.2), (6.1, 2.3), 2.3).abs() - 0.55;
+            let bot_knob = sd_circle(p, (11.7, 10.2), 1.6);
+            c(top_track.min(top_knob).min(bot_track).min(bot_knob))
+        }
+        StatusSymbol::Lock => {
+            let body = sd_box(p, (5.5, 8.8), (3.7, 2.8), 1.0);
+            let shackle_arc = sd_arc(p, (5.5, 5.2), (0.0, -1.0), 2.2, 0.6, std::f32::consts::FRAC_PI_2);
+            let shackle_l = sd_segment(p, (3.3, 5.2), (3.3, 6.4), 0.6);
+            let shackle_r = sd_segment(p, (7.7, 5.2), (7.7, 6.4), 0.6);
+            c(body.min(shackle_arc).min(shackle_l).min(shackle_r))
+        }
+        StatusSymbol::Bluetooth => {
+            let stem = sd_segment(p, (6.0, 2.0), (6.0, 13.0), 0.7);
+            let a = sd_segment(p, (6.0, 2.0), (9.4, 4.8), 0.7);
+            let b = sd_segment(p, (9.4, 4.8), (2.8, 10.2), 0.7);
+            let c_seg = sd_segment(p, (2.8, 4.8), (9.4, 10.2), 0.7);
+            let d_seg = sd_segment(p, (9.4, 10.2), (6.0, 13.0), 0.7);
+            c(stem.min(a).min(b).min(c_seg).min(d_seg))
+        }
+        StatusSymbol::Display => {
+            let frame = sd_box(p, (8.0, 5.8), (6.2, 4.1), 1.4).abs() - 0.65;
+            let stand = sd_segment(p, (8.0, 10.2), (8.0, 12.2), 0.75);
+            let base = sd_segment(p, (5.0, 12.4), (11.0, 12.4), 0.7);
+            c(frame.min(stand).min(base))
+        }
+        StatusSymbol::Moon => {
+            let outer = sd_circle(p, (7.0, 7.2), 5.2);
+            let cutout = sd_circle(p, (9.5, 5.4), 4.4);
+            c(outer.max(-cutout))
+        }
+        StatusSymbol::Bell => {
+            let dome = sd_circle(p, (7.0, 6.4), 3.6).max(p.1 - 9.4);
+            let skirt = sd_box(p, (7.0, 8.2), (4.0, 1.5), 1.0);
+            let brim = sd_segment(p, (2.4, 10.0), (11.6, 10.0), 0.75);
+            let clapper = sd_circle(p, (7.0, 11.7), 1.15);
+            let top = sd_circle(p, (7.0, 2.4), 0.8);
+            c(dome.min(skirt).min(brim).min(clapper).min(top))
         }
     }
 }
@@ -241,7 +302,7 @@ fn sd_polygon(p: (f32, f32), v: &[(f32, f32)]) -> f32 {
 mod tests {
     use super::*;
 
-    const ALL: [StatusSymbol; 11] = [
+    const ALL: [StatusSymbol; 17] = [
         StatusSymbol::ChevronUp,
         StatusSymbol::Wifi { bars: 1 },
         StatusSymbol::Wifi { bars: 2 },
@@ -253,6 +314,12 @@ mod tests {
         StatusSymbol::SpeakerMuted,
         StatusSymbol::BatteryOutline,
         StatusSymbol::Bolt,
+        StatusSymbol::ControlCenter,
+        StatusSymbol::Lock,
+        StatusSymbol::Bluetooth,
+        StatusSymbol::Display,
+        StatusSymbol::Moon,
+        StatusSymbol::Bell,
     ];
 
     fn ink(symbol: StatusSymbol, scale: f32) -> (u32, u32, f32, Vec<u8>) {

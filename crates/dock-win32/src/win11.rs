@@ -7,8 +7,8 @@ use crate::appbar;
 use crate::error::{OsError, OsResult};
 use crate::jumplist::{self, KnownCategory, ShellLinkData};
 use crate::types::{
-    NetworkStatus, PowerStatus, RgbaImage, ScreenMetrics, StatusFlyout, StatusFlyoutAnchor,
-    TrayIconInfo, VolumeStatus, WindowsShortcut,
+    AudioOutputDevice, NetworkDetails, NetworkStatus, PowerDetails, PowerStatus, RgbaImage,
+    ScreenMetrics, StatusFlyout, StatusFlyoutAnchor, TrayIconInfo, VolumeStatus, WindowsShortcut,
 };
 use dock_core::{
     JumpList, JumpListEntry, Rect, RecycleBinStatus, ShellCommand, WindowCommand, WindowInfo,
@@ -44,8 +44,8 @@ use windows::Win32::System::Shutdown::{ExitWindowsEx, LockWorkStation, EWX_LOGOF
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::Common::IObjectArray;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SZ, REG_VALUE_TYPE,
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
+    REG_VALUE_TYPE,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
@@ -54,7 +54,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_A,
-    VK_B, VK_D, VK_LCONTROL, VK_LWIN, VK_N, VK_S, VK_TAB, VK_W,
+    VK_B, VK_D, VK_LCONTROL, VK_LWIN, VK_N, VK_P, VK_S, VK_TAB, VK_W,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::Shell::{
@@ -93,8 +93,6 @@ unsafe extern "system" {
     ) -> u32;
 }
 
-const AUTOSTART_SUBKEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
-const AUTOSTART_VALUE: PCWSTR = w!("DockWin11");
 const PERSONALIZE_SUBKEY: PCWSTR =
     w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
 const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(0x0000_0002);
@@ -198,8 +196,8 @@ fn primary_monitor_rect() -> RECT {
 
 pub struct Win11Bridge {
     work_area_lock: Mutex<()>,
-    /// Network/volume reader for the status icons, started on the first query.
-    indicators: OnceLock<crate::indicators::IndicatorPoller>,
+    /// Network/volume reader for the status icons, started eagerly in the background.
+    indicators: crate::indicators::IndicatorPoller,
 }
 
 impl Win11Bridge {
@@ -218,14 +216,17 @@ impl Win11Bridge {
                 let _ = ORIGINAL_WORK_AREA.set(rect);
             }
         }
-        // A previous run crashed while replacing the taskbar: put the original state back
-        // first (the taskbar policy hides it again right away if still configured).
-        appbar::recover_after_crash();
         Self {
             work_area_lock: Mutex::new(()),
-            indicators: OnceLock::new(),
+            indicators: crate::indicators::IndicatorPoller::start(),
         }
     }
+}
+
+/// Whether `set_work_area_inset` fell back to `SPI_SETWORKAREA` because Explorer was not ready
+/// yet, and Explorer's taskbar has now appeared so real AppBar reservations can be registered.
+pub fn needs_appbar_upgrade() -> bool {
+    SPI_FALLBACK_USED.load(Ordering::SeqCst) && appbar::is_taskbar_present()
 }
 
 impl Default for Win11Bridge {
@@ -303,6 +304,7 @@ impl OsBridge for Win11Bridge {
             .iter()
             .all(|&(edge, thickness)| appbar::reserve(edge, thickness));
         if all_ok {
+            SPI_FALLBACK_USED.store(false, Ordering::SeqCst);
             return Ok(());
         }
         tracing::warn!("shell refused the appbar reservation: falling back to SPI_SETWORKAREA");
@@ -768,53 +770,11 @@ impl OsBridge for Win11Bridge {
     }
 
     fn set_autostart(&self, enabled: bool, executable_path: &str) -> OsResult<()> {
-        unsafe {
-            let mut key = HKEY::default();
-            RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                AUTOSTART_SUBKEY,
-                Some(0),
-                KEY_SET_VALUE,
-                &mut key,
-            )
-            .ok()
-            .map_err(|e| OsError::Api {
-                context: "RegOpenKeyExW(Run)",
-                message: e.to_string(),
-            })?;
-
-            let res = if enabled {
-                let quoted = format!("\"{executable_path}\"");
-                let wide = to_wide_null(&quoted);
-                let bytes = std::slice::from_raw_parts(
-                    wide.as_ptr() as *const u8,
-                    wide.len() * std::mem::size_of::<u16>(),
-                );
-                RegSetValueExW(key, AUTOSTART_VALUE, Some(0), REG_SZ, Some(bytes)).ok()
-            } else {
-                let _ = RegDeleteValueW(key, AUTOSTART_VALUE);
-                Ok(())
-            };
-            let _ = RegCloseKey(key);
-            res.map_err(|e| OsError::Api {
-                context: "RegSetValueExW(DockWin11)",
-                message: e.to_string(),
-            })
-        }
+        crate::autostart::set_autostart(enabled, executable_path)
     }
 
     fn is_autostart_enabled(&self) -> OsResult<bool> {
-        unsafe {
-            let mut key = HKEY::default();
-            if RegOpenKeyExW(HKEY_CURRENT_USER, AUTOSTART_SUBKEY, Some(0), KEY_READ, &mut key)
-                .is_err()
-            {
-                return Ok(false);
-            }
-            let exists = RegQueryValueExW(key, AUTOSTART_VALUE, None, None, None, None).is_ok();
-            let _ = RegCloseKey(key);
-            Ok(exists)
-        }
+        crate::autostart::is_autostart_enabled()
     }
 
     fn trigger_shortcut(&self, shortcut: WindowsShortcut) -> OsResult<()> {
@@ -859,15 +819,66 @@ impl OsBridge for Win11Bridge {
     }
 
     fn query_network_status(&self) -> NetworkStatus {
-        self.indicators
-            .get_or_init(crate::indicators::IndicatorPoller::start)
-            .network()
+        self.indicators.network()
     }
 
     fn query_volume_status(&self) -> Option<VolumeStatus> {
+        self.indicators.volume()
+    }
+
+    fn set_volume_percent(&self, percent: u8) -> OsResult<()> {
+        let pct = percent.min(100);
+        crate::status_actions::set_master_volume(pct)?;
+        let prev_muted = self.indicators.volume().is_some_and(|v| v.muted);
+        self.indicators.set_volume_snapshot(VolumeStatus {
+            percent: pct,
+            muted: if pct > 0 { false } else { prev_muted },
+        });
+        Ok(())
+    }
+
+    fn set_volume_muted(&self, muted: bool) -> OsResult<()> {
+        crate::status_actions::set_master_mute(muted)?;
+        let pct = self.indicators.volume().map(|v| v.percent).unwrap_or(50);
         self.indicators
-            .get_or_init(crate::indicators::IndicatorPoller::start)
-            .volume()
+            .set_volume_snapshot(VolumeStatus { percent: pct, muted });
+        Ok(())
+    }
+
+    fn list_audio_outputs(&self) -> Vec<AudioOutputDevice> {
+        crate::status_actions::list_audio_outputs()
+    }
+
+    fn set_default_audio_output(&self, device_id: &str) -> OsResult<()> {
+        crate::status_actions::set_default_audio_output(device_id)
+    }
+
+    fn query_network_details(&self, trigger_scan: bool) -> NetworkDetails {
+        crate::status_actions::query_network_details(self.indicators.network(), trigger_scan)
+    }
+
+    fn connect_wifi(&self, ssid: &str) -> OsResult<()> {
+        if !crate::status_actions::connect_wifi_saved(ssid)? {
+            let _ = self.open_uri("ms-settings:network-wifi");
+        }
+        Ok(())
+    }
+
+    fn disconnect_wifi(&self) -> OsResult<()> {
+        crate::status_actions::disconnect_wifi()
+    }
+
+    fn query_power_details(&self) -> PowerDetails {
+        crate::status_actions::query_power_details(self.query_power_status())
+    }
+
+    fn set_power_plan(&self, plan_id: &str) -> OsResult<()> {
+        crate::status_actions::set_power_plan(plan_id)
+    }
+
+    fn trigger_project_menu(&self) -> OsResult<()> {
+        send_chord(&[VK_LWIN, VK_P]);
+        Ok(())
     }
 
     fn list_tray_icons(&self) -> Vec<TrayIconInfo> {

@@ -14,6 +14,9 @@ use windows::Win32::Foundation::{
     GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::RemoteDesktop::{
+    WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{
@@ -32,19 +35,26 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterShellHookWindow,
     RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
     TranslateMessage, CS_HREDRAW, CS_VREDRAW, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE,
-    MB_ICONERROR, MB_OK, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN,
-    SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE,
-    WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES,
-    WM_ENDSESSION, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    MB_ICONERROR, MB_OK, MSG, MWMO_INPUTAVAILABLE, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
+    PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION, WM_HOTKEY, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST,
+    WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_TIMER,
+    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WTS_SESSION_UNLOCK,
 };
 
 const EMERGENCY_RESTORE_HOTKEY_ID: i32 = 1;
 const OS_POLL_TIMER_ID: usize = 1;
 const ANIM_TIMER_ID: usize = 2;
 const CLOCK_TIMER_ID: usize = 3;
+/// One-shot timer shortly after startup to pull the non-blocking initial indicator snapshot.
+const INITIAL_STATUS_TIMER_ID: usize = 4;
+/// Short burst of re-checks after session unlock / resume from sleep so Explorer cannot leave
+/// its native taskbar visible or push the Dock behind it.
+const UNLOCK_REASSERT_TIMER_ID: usize = 5;
+const UNLOCK_REASSERT_DELAYS_MS: [u32; 3] = [150, 400, 900];
 const WM_APP_DEFERRED: u32 = WM_APP + 1;
 /// Posted by a second `dock-win11` launch: open "Ajustes do Dock" in the running instance.
 const WM_APP_OPEN_SETTINGS: u32 = WM_APP + 2;
@@ -115,11 +125,18 @@ pub fn set_top_bar_requested(requested: bool) {
     }
 }
 
+pub(crate) fn top_bar_requested() -> bool {
+    TOP_BAR_REQUESTED.load(Ordering::SeqCst)
+}
+
 thread_local! {
     static ACTIVE_RUNTIME: RefCell<Option<WinRuntimeState>> = const { RefCell::new(None) };
     static PENDING_SETTINGCHANGE: Cell<bool> = const { Cell::new(false) };
     static PENDING_EMERGENCY_RESTORE: Cell<bool> = const { Cell::new(false) };
+    static PENDING_SHELL_RECOVERY: Cell<bool> = const { Cell::new(false) };
     static SHELLHOOK_MSG: Cell<u32> = const { Cell::new(0) };
+    static TASKBAR_CREATED_MSG: Cell<u32> = const { Cell::new(0) };
+    static UNLOCK_REASSERT_STAGE: Cell<usize> = const { Cell::new(0) };
 }
 
 struct WinRuntimeState {
@@ -339,6 +356,14 @@ pub fn run(mut controller: DockController, open_settings_immediately: bool) -> R
             HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0),
             VK_R.0 as u32,
         );
+        // Watch for Explorer showing its taskbar right away, even while DX12 initializes.
+        dock_win32::appbar::install_taskbar_watch();
+        // Catch Explorer starting after an early logon launch (or restarting later).
+        let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
+        TASKBAR_CREATED_MSG.with(|m| m.set(taskbar_created));
+        // Receive WTS_SESSION_UNLOCK immediately when the user unlocks Windows 11.
+        let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+
         // Instant window created/destroyed/activated/flash notifications (no 300ms polling lag).
         let shell_msg = RegisterWindowMessageW(w!("SHELLHOOK"));
         let shell_hook_active = shell_msg != 0 && RegisterShellHookWindow(hwnd).as_bool();
@@ -367,15 +392,34 @@ pub fn run(mut controller: DockController, open_settings_immediately: bool) -> R
                 .map_err(|e| format!("initial GPU frame failed: {e}"))?;
         }
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        // Let the host (Dynamic Island) create WebView2 now that the Dock is on screen.
+        crate::embedded::signal_ready();
         tracing::info!("dock-win11 overlay visible (dpi_scale={:.2})", dpi_scale);
+
+        // Sync Windows logon autostart off the critical path so Task Scheduler COM never stalls
+        // startup before the Dock is visible.
+        {
+            let os = controller.os.clone();
+            let autostart = controller.state.config.start_with_windows;
+            let exe_path = controller.exe_path.clone();
+            let _ = std::thread::Builder::new()
+                .name("dock-autostart-sync".into())
+                .spawn(move || {
+                    if let Err(err) = os.set_autostart(autostart, &exe_path) {
+                        tracing::warn!("failed to sync Windows autostart: {err}");
+                    }
+                });
+        }
+
+        // Pull the non-blocking background indicator snapshot shortly after boot without waiting
+        // for the 5 s status cadence.
+        let _ = SetTimer(Some(hwnd), INITIAL_STATUS_TIMER_ID, 500, None);
 
         if open_settings_immediately {
             controller.open_settings_requested = true;
         }
         // Maximize/restore of other apps' windows, as they happen (rounded window corners).
         dock_win32::window_corners::install_event_hook();
-        // The native taskbar Explorer shows again is hidden at once (not only by the poll).
-        dock_win32::appbar::install_taskbar_watch();
         // Applied before the runtime is installed: no wnd_proc borrow can be active yet.
         controller.set_top_bar_requested(TOP_BAR_REQUESTED.load(Ordering::SeqCst));
         controller.defer_os_policies = true;
@@ -563,6 +607,54 @@ fn handle_emergency_restore() -> bool {
     .is_some()
 }
 
+fn assert_overlay_topmost(hwnd: HWND) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+fn handle_shell_recovery(hwnd: HWND) -> bool {
+    dock_win32::appbar::on_explorer_restarted();
+    assert_overlay_topmost(hwnd);
+    with_rt(|rt| {
+        rt.controller.reapply_after_shell_event();
+        rt.renderer.invalidate_frame();
+        rt.needs_render = true;
+    })
+    .is_some()
+}
+
+/// Immediately hides any taskbar Explorer showed on unlock/resume, re-asserts topmost z-order,
+/// and starts a short burst of follow-up checks in case Explorer re-shows it mid-transition.
+unsafe fn trigger_unlock_reassert(hwnd: HWND) {
+    dock_win32::appbar::enforce_taskbar_hidden();
+    assert_overlay_topmost(hwnd);
+    with_rt(|rt| {
+        if dock_win32::win11::needs_appbar_upgrade() {
+            rt.controller.reapply_after_shell_event();
+        }
+        rt.renderer.invalidate_frame();
+        rt.needs_render = true;
+    });
+    UNLOCK_REASSERT_STAGE.with(|s| s.set(0));
+    unsafe {
+        let _ = SetTimer(
+            Some(hwnd),
+            UNLOCK_REASSERT_TIMER_ID,
+            UNLOCK_REASSERT_DELAYS_MS[0],
+            None,
+        );
+    }
+}
+
 unsafe fn process_deferred_events(hwnd: HWND) {
     if PENDING_EMERGENCY_RESTORE.with(|p| p.replace(false)) {
         restore_taskbar_emergency();
@@ -571,6 +663,13 @@ unsafe fn process_deferred_events(hwnd: HWND) {
             unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_APP_DEFERRED, WPARAM(0), LPARAM(0));
             }
+        }
+    }
+
+    if PENDING_SHELL_RECOVERY.with(|p| p.replace(false)) && !handle_shell_recovery(hwnd) {
+        PENDING_SHELL_RECOVERY.with(|p| p.set(true));
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_APP_DEFERRED, WPARAM(0), LPARAM(0));
         }
     }
 
@@ -585,10 +684,13 @@ unsafe fn process_deferred_events(hwnd: HWND) {
 unsafe fn cleanup_and_exit(hwnd: HWND) {
     unsafe {
         let _ = UnregisterHotKey(Some(hwnd), EMERGENCY_RESTORE_HOTKEY_ID);
+        let _ = WTSUnRegisterSessionNotification(hwnd);
         let _ = DeregisterShellHookWindow(hwnd);
         let _ = KillTimer(Some(hwnd), OS_POLL_TIMER_ID);
         let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
         let _ = KillTimer(Some(hwnd), CLOCK_TIMER_ID);
+        let _ = KillTimer(Some(hwnd), INITIAL_STATUS_TIMER_ID);
+        let _ = KillTimer(Some(hwnd), UNLOCK_REASSERT_TIMER_ID);
     }
     // Zoomed windows maximized again while the Dock's work area is still there: Windows then
     // fits them to the restored one.
@@ -646,6 +748,18 @@ fn logical_point(rt: &WinRuntimeState, lparam: LPARAM) -> (f32, f32) {
 }
 
 unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let taskbar_created = TASKBAR_CREATED_MSG.with(|m| m.get());
+    if taskbar_created != 0 && msg == taskbar_created {
+        tracing::info!("TaskbarCreated received: re-applying taskbar hiding and AppBars");
+        if !handle_shell_recovery(hwnd) {
+            PENDING_SHELL_RECOVERY.with(|p| p.set(true));
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_APP_DEFERRED, WPARAM(0), LPARAM(0));
+            }
+        }
+        return LRESULT(0);
+    }
+
     let shell_msg = SHELLHOOK_MSG.with(|m| m.get());
     if shell_msg != 0 && msg == shell_msg {
         let target = lparam.0 as usize as u64;
@@ -837,6 +951,9 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         WM_TIMER => {
             if wparam.0 == OS_POLL_TIMER_ID {
                 with_rt(|rt| {
+                    if dock_win32::win11::needs_appbar_upgrade() {
+                        rt.controller.reapply_after_shell_event();
+                    }
                     if rt
                         .controller
                         .poll_os_state_scheduled(Instant::now(), !rt.shell_hook_active)
@@ -854,6 +971,53 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                         rt.needs_render = true;
                     }
                 });
+            } else if wparam.0 == INITIAL_STATUS_TIMER_ID {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), INITIAL_STATUS_TIMER_ID);
+                }
+                with_rt(|rt| {
+                    if dock_win32::win11::needs_appbar_upgrade() {
+                        rt.controller.reapply_after_shell_event();
+                    }
+                    if rt.controller.poll_os_state() {
+                        rt.needs_render = true;
+                    }
+                });
+            } else if wparam.0 == UNLOCK_REASSERT_TIMER_ID {
+                dock_win32::appbar::enforce_taskbar_hidden();
+                assert_overlay_topmost(hwnd);
+                with_rt(|rt| {
+                    if dock_win32::win11::needs_appbar_upgrade() {
+                        rt.controller.reapply_after_shell_event();
+                    }
+                });
+                let next_stage = UNLOCK_REASSERT_STAGE.with(|s| {
+                    let next = s.get() + 1;
+                    s.set(next);
+                    next
+                });
+                unsafe {
+                    if let Some(&delay_ms) = UNLOCK_REASSERT_DELAYS_MS.get(next_stage) {
+                        let _ = SetTimer(Some(hwnd), UNLOCK_REASSERT_TIMER_ID, delay_ms, None);
+                    } else {
+                        let _ = KillTimer(Some(hwnd), UNLOCK_REASSERT_TIMER_ID);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_WTSSESSION_CHANGE => {
+            if wparam.0 as u32 == WTS_SESSION_UNLOCK {
+                tracing::info!("WTS_SESSION_UNLOCK received: enforcing taskbar hidden and topmost");
+                unsafe { trigger_unlock_reassert(hwnd) };
+            }
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST => {
+            let code = wparam.0 as u32;
+            if code == PBT_APMRESUMEAUTOMATIC || code == PBT_APMRESUMESUSPEND {
+                tracing::info!("WM_POWERBROADCAST resume received: enforcing taskbar hidden and topmost");
+                unsafe { trigger_unlock_reassert(hwnd) };
             }
             LRESULT(0)
         }

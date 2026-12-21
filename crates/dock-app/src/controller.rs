@@ -1,4 +1,4 @@
-use crate::status_pill::StatusBarController;
+use crate::status_pill::{StatusBarController, StatusPopoverEffect};
 use chrono::Local;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use dock_core::{
@@ -7,7 +7,7 @@ use dock_core::{
     StackDisplayStyle, StackFolderConfig, StackSortBy, SystemButton, WindowCommand,
 };
 use dock_render::{
-    build_dock_scene_with_thumbnails, file_icon_key, system_button_icon, DockScene,
+    build_dock_scene_full, file_icon_key, system_button_icon, DockScene,
     MenuHit, StatusBarScene, TextureAtlas,
 };
 use dock_settings::SettingsEvent;
@@ -255,6 +255,17 @@ impl DockController {
         config_path: PathBuf,
         exe_path: String,
     ) -> Self {
+        Self::new_with_options(os, config, config_path, exe_path, false, false)
+    }
+
+    pub fn new_with_options(
+        os: Arc<dyn OsBridge>,
+        config: DockConfig,
+        config_path: PathBuf,
+        exe_path: String,
+        top_bar_requested: bool,
+        defer_initial_autostart: bool,
+    ) -> Self {
         let metrics = os.screen_metrics();
         let mut state = DockState::new(config, metrics.width, metrics.height);
         state.system_is_dark = os.is_system_dark_mode();
@@ -262,6 +273,10 @@ impl DockController {
         let (settings_tx, settings_rx) = unbounded();
         let mut atlas = TextureAtlas::new(2048, 2048);
         atlas.set_text_scale(metrics.dpi_scale.max(1.0));
+        // When the runtime defers initial autostart sync until after the first frame, mark the
+        // initial value as applied so startup does not block on COM Task Scheduler I/O before
+        // the Dock is visible; subsequent user toggles still apply immediately.
+        let initial_autostart = defer_initial_autostart.then_some(state.config.start_with_windows);
         let mut ctrl = Self {
             os: os.clone(),
             state,
@@ -282,7 +297,7 @@ impl DockController {
             defer_os_policies: false,
             os_policy_dirty: false,
             overlay_hwnd: None,
-            top_bar_requested: false,
+            top_bar_requested,
             pending_restore_taskbar: false,
             press: None,
             menu_press: false,
@@ -299,7 +314,7 @@ impl DockController {
             icons_dirty: true,
             poll_timings: PollTimings::new(),
             save_pending: None,
-            applied_autostart: None,
+            applied_autostart: initial_autostart,
             applied_corner_rounding: None,
             icons_dark: None,
             menu_has_focus: false,
@@ -307,8 +322,10 @@ impl DockController {
             focus_moved_by_action: false,
             focus_request: FocusRequest::None,
         };
-        ctrl.resolve_pinned_shortcuts();
+        // Hide the native taskbar and reserve the work area first, before any shortcut COM I/O,
+        // recycle-bin query or icon extraction runs.
         ctrl.apply_os_policies();
+        ctrl.resolve_pinned_shortcuts();
         ctrl.poll_os_state();
         let _ = ctrl.tick_and_build_scene(0.0);
         ctrl
@@ -395,6 +412,16 @@ impl DockController {
 
     pub fn top_bar_requested(&self) -> bool {
         self.top_bar_requested
+    }
+
+    /// Re-enforces native taskbar hiding and re-registers work-area AppBar reservations after
+    /// Explorer starts/restarts (`TaskbarCreated`) or an early-logon shell race.
+    pub fn reapply_after_shell_event(&mut self) {
+        if self.state.config.hide_native_taskbar {
+            let _ = self.os.set_native_taskbar_hidden(true);
+        }
+        self.taskbar_guard.invalidate_work_area_cache();
+        self.apply_os_policies();
     }
 
     pub fn request_restore_taskbar(&mut self) {
@@ -806,8 +833,11 @@ impl DockController {
     /// Returns whether `(px, py)` hits any interactive surface (Dock pill, magnified icons, popups, status icons).
     /// Used by Win32 `WM_NCHITTEST` for seamless click-through elsewhere on the desktop.
     pub fn is_point_interactive(&self, px: f32, py: f32) -> bool {
-        // An open menu or Stack catches every click so clicking anywhere dismisses it.
-        if self.state.context_menu.is_some() || self.state.active_stack.is_some() {
+        // An open menu, Stack, or status popover catches every click so clicking anywhere dismisses it.
+        if self.state.context_menu.is_some()
+            || self.state.active_stack.is_some()
+            || self.status_bar.is_popover_open()
+        {
             return true;
         }
         // Only the icons themselves: the space between them stays click-through.
@@ -827,9 +857,11 @@ impl DockController {
         self.state.compute_layout().is_point_interactive(px, py)
     }
 
-    /// The runtime should hold mouse capture (press on an icon or drag in progress).
+    /// The runtime should hold mouse capture (press on an icon, drag, or volume slider drag).
     pub fn wants_mouse_capture(&self) -> bool {
-        self.press.is_some() || self.state.drag.is_some()
+        self.press.is_some()
+            || self.state.drag.is_some()
+            || self.status_bar.is_dragging_volume()
     }
 
     fn menu_hit(&self, px: f32, py: f32) -> MenuHit {
@@ -846,6 +878,17 @@ impl DockController {
 
     pub fn on_mouse_move(&mut self, px: f32, py: f32) {
         self.state.cursor_pos = Some((px, py));
+        if self.status_bar.is_popover_open() {
+            let pop_layout = self
+                .last_scene
+                .as_ref()
+                .and_then(|s| s.status_popover.as_ref());
+            self.status_bar
+                .on_mouse_move(px, py, pop_layout, self.os.as_ref());
+            if self.status_bar.is_dragging_volume() {
+                return;
+            }
+        }
         if self.state.context_menu.is_some() {
             let hit = self.menu_hit(px, py);
             if let Some(menu) = self.state.context_menu.as_mut() {
@@ -916,12 +959,50 @@ impl DockController {
             return;
         }
 
-        // 2. Top-right status icons
+        // 2. Top-right status icons (checked before popover outside-dismiss so switching takes 1 click)
         if self.state.config.show_status_pill
             && let Some(ref bar) = self.last_status_bar
-            && self.status_bar.handle_click(bar, px, py, self.os.as_ref())
         {
-            self.state.close_popups();
+            let was_open = self.status_bar.is_popover_open();
+            if self.status_bar.handle_click(bar, px, py, self.os.as_ref()) {
+                if !was_open && self.status_bar.is_popover_open() {
+                    self.menu_prev_foreground = self
+                        .os
+                        .foreground_window()
+                        .filter(|&h| Some(h) != self.overlay_hwnd);
+                }
+                self.state.close_popups();
+                return;
+            }
+        }
+
+        // 2b. Open status popover (slider drag, device/Wi-Fi/power/calendar actions, or outside-dismiss)
+        if self.status_bar.is_popover_open() {
+            let pop_layout = self
+                .last_scene
+                .as_ref()
+                .and_then(|s| s.status_popover.clone());
+            if let Some(pop_layout) = pop_layout {
+                let effect = self.status_bar.on_popover_mouse_down(
+                    px,
+                    py,
+                    &pop_layout,
+                    self.last_status_bar.as_ref(),
+                    self.os.as_ref(),
+                );
+                match effect {
+                    StatusPopoverEffect::OpenDockSettings => {
+                        self.focus_moved_by_action = true;
+                        self.open_settings_requested = true;
+                    }
+                    StatusPopoverEffect::FocusMoved => {
+                        self.focus_moved_by_action = true;
+                    }
+                    StatusPopoverEffect::None => {}
+                }
+            } else {
+                self.status_bar.close_popover();
+            }
             return;
         }
 
@@ -993,6 +1074,10 @@ impl DockController {
     }
 
     pub fn on_left_mouse_up(&mut self, px: f32, py: f32, _modifiers: Modifiers) {
+        if self.status_bar.is_dragging_volume() {
+            self.status_bar.on_mouse_up();
+            return;
+        }
         if self.state.drag.is_some() {
             if self.state.finish_drag() {
                 self.mark_config_dirty();
@@ -1036,6 +1121,10 @@ impl DockController {
     /// Right button released: Windows 11 Jump List menu (Shift = window menu).
     pub fn on_right_click(&mut self, px: f32, py: f32, modifiers: Modifiers) {
         self.press = None;
+        if self.status_bar.is_popover_open() {
+            self.status_bar.close_popover();
+            return;
+        }
         if self.state.drag.is_some() {
             return;
         }
@@ -1113,6 +1202,10 @@ impl DockController {
             }
             return true;
         }
+        if key == MenuKey::Escape && self.status_bar.is_popover_open() {
+            self.status_bar.close_popover();
+            return true;
+        }
         if key == MenuKey::Escape && self.state.active_stack.is_some() {
             self.state.active_stack = None;
             return true;
@@ -1125,6 +1218,7 @@ impl DockController {
         if self.state.context_menu.is_some() {
             self.state.context_menu = None;
         }
+        self.status_bar.close_popover();
         // Focus already went elsewhere: nothing to restore.
         self.menu_has_focus = false;
         self.menu_prev_foreground = None;
@@ -1134,6 +1228,7 @@ impl DockController {
     /// Mouse capture was taken away mid-gesture: cancel press/drag safely.
     pub fn on_capture_lost(&mut self) {
         self.press = None;
+        self.status_bar.cancel_drag();
         if self.state.cancel_drag() {
             tracing::debug!("drag cancelled: mouse capture lost");
         }
@@ -1141,7 +1236,7 @@ impl DockController {
 
     /// Focus hand-off the runtime must perform (called after every input event and tick).
     pub fn take_focus_request(&mut self) -> FocusRequest {
-        let open = self.state.context_menu.is_some();
+        let open = self.state.context_menu.is_some() || self.status_bar.is_popover_open();
         if open && !self.menu_has_focus {
             self.menu_has_focus = true;
             self.focus_request = FocusRequest::TakeForMenu;
@@ -1727,10 +1822,11 @@ impl DockController {
         }
         self.ensure_item_icons_loaded();
         let animating = self.state.tick(dt);
+        let popover_anim = self.status_bar.tick(dt, self.os.as_ref());
         self.refresh_preview_thumbnails_if_needed();
         let layout = self.state.compute_layout();
+        let now = Local::now();
         let status_bar = if self.state.config.show_status_pill {
-            let now = Local::now();
             self.last_clock_minute = Some(now.timestamp().div_euclid(60));
             Some(self.status_bar.build_scene(
                 self.state.screen_width,
@@ -1742,13 +1838,23 @@ impl DockController {
             ))
         } else {
             self.last_clock_minute = None;
+            self.status_bar.close_popover();
             None
         };
-        let scene = build_dock_scene_with_thumbnails(
+        let status_popover_model = status_bar.as_ref().and_then(|bar| {
+            self.status_bar.build_popover_model(
+                bar,
+                self.state.config.window_gap,
+                now,
+                self.state.config.clock_24h,
+            )
+        });
+        let scene = build_dock_scene_full(
             &self.state,
             &layout,
             &mut self.atlas,
             status_bar.as_ref(),
+            status_popover_model.as_ref(),
             Some(&self.cached_thumbnail_hwnds),
         );
         self.state.preview_hold_rect = scene
@@ -1756,7 +1862,7 @@ impl DockController {
             .as_ref()
             .map(|pv| pv.container_rect.union(&pv.hover_bridge_rect));
         self.last_scene = Some(scene);
-        // Quick Settings and the hidden tray icons open under the icons (only when they move).
+        // Hidden tray icons and notifications anchor under the top icons.
         let anchor = status_bar
             .as_ref()
             .and_then(|bar| StatusBarController::flyout_anchor(bar, self.atlas.text_scale()));
@@ -1765,7 +1871,7 @@ impl DockController {
             self.flyout_anchor = anchor;
         }
         self.last_status_bar = status_bar;
-        animating || settings_changed || pressing
+        animating || popover_anim || settings_changed || pressing
     }
 }
 
@@ -2482,6 +2588,174 @@ mod tests {
         let changed_21s = ctrl.poll_os_state_scheduled(base + Duration::from_secs(21), false);
         assert!(changed_21s);
         assert_eq!(ctrl.state.recycle_bin.item_count, 3);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reapply_after_shell_event_re_hides_taskbar_and_re_registers_work_area() {
+        let (mut ctrl, mock, dir) = make_controller();
+        let calls_before = mock.state.lock().set_work_area_calls;
+        mock.state.lock().taskbar_hidden = false;
+
+        ctrl.reapply_after_shell_event();
+
+        assert!(mock.state.lock().taskbar_hidden);
+        assert_eq!(mock.state.lock().set_work_area_calls, calls_before + 1);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn new_with_options_defers_initial_autostart_until_user_toggles() {
+        let mock = Arc::new(MockOsBridge::new());
+        let dir = std::env::temp_dir().join(format!(
+            "dock_ctrl_defer_auto_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let mut ctrl = DockController::new_with_options(
+            mock.clone(),
+            DockConfig::default(),
+            dir.join("config.toml"),
+            r"C:\Program Files\Win Dock Island\Win Dock Island.exe".into(),
+            true,
+            true,
+        );
+        assert_eq!(mock.state.lock().set_autostart_calls, 0);
+        assert!(ctrl.top_bar_requested());
+
+        // User toggling autostart later still applies immediately.
+        ctrl.state.config.start_with_windows = !ctrl.state.config.start_with_windows;
+        ctrl.apply_os_policies();
+        assert_eq!(mock.state.lock().set_autostart_calls, 1);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn status_bar_popovers_control_sound_network_battery_and_switch_in_one_click() {
+        use dock_render::{StatusItemKind, StatusPopoverAction, StatusPopoverKind};
+
+        let (mut ctrl, mock, dir) = make_controller();
+        let _ = ctrl.tick_and_build_scene(0.016);
+
+        // 1. Click Volume icon -> Sound popover opens right at the top.
+        let vol_rect = ctrl
+            .last_status_bar
+            .as_ref()
+            .unwrap()
+            .item(StatusItemKind::Volume)
+            .unwrap()
+            .rect;
+        ctrl.on_left_mouse_down(vol_rect.center_x(), vol_rect.center_y(), Modifiers::NONE);
+        assert_eq!(ctrl.status_bar.active_popover_kind(), Some(StatusPopoverKind::Sound));
+        assert!(ctrl.is_point_interactive(10.0, 500.0)); // click-outside dismiss active
+        let _ = ctrl.tick_and_build_scene(0.2);
+
+        // Drag volume slider to 50%
+        let slider = ctrl
+            .last_scene
+            .as_ref()
+            .unwrap()
+            .status_popover
+            .as_ref()
+            .unwrap()
+            .volume_slider_rect
+            .unwrap();
+        ctrl.on_left_mouse_down(slider.center_x(), slider.center_y(), Modifiers::NONE);
+        assert!(ctrl.wants_mouse_capture());
+        assert_eq!(mock.state.lock().volume.unwrap().percent, 50);
+        ctrl.on_mouse_move(slider.right(), slider.center_y());
+        assert_eq!(mock.state.lock().volume.unwrap().percent, 100);
+        ctrl.on_left_mouse_up(slider.right(), slider.center_y(), Modifiers::NONE);
+        assert!(!ctrl.wants_mouse_capture());
+
+        // Select second audio output device
+        let headset_btn = ctrl
+            .last_scene
+            .as_ref()
+            .unwrap()
+            .status_popover
+            .as_ref()
+            .unwrap()
+            .buttons
+            .iter()
+            .find(|b| b.action == StatusPopoverAction::SelectAudioOutput("out:headset".into()))
+            .unwrap()
+            .rect;
+        ctrl.on_left_mouse_down(headset_btn.center_x(), headset_btn.center_y(), Modifiers::NONE);
+        assert!(mock
+            .state
+            .lock()
+            .audio_outputs
+            .iter()
+            .any(|d| d.id == "out:headset" && d.is_default));
+
+        // 2. Click Network icon directly -> switches in 1 click to Network popover!
+        let net_rect = ctrl
+            .last_status_bar
+            .as_ref()
+            .unwrap()
+            .item(StatusItemKind::Network)
+            .unwrap()
+            .rect;
+        ctrl.on_left_mouse_down(net_rect.center_x(), net_rect.center_y(), Modifiers::NONE);
+        assert_eq!(ctrl.status_bar.active_popover_kind(), Some(StatusPopoverKind::Network));
+        let _ = ctrl.tick_and_build_scene(0.2);
+
+        // Connect to saved Wi-Fi network
+        let wifi_btn = ctrl
+            .last_scene
+            .as_ref()
+            .unwrap()
+            .status_popover
+            .as_ref()
+            .unwrap()
+            .buttons
+            .iter()
+            .find(|b| b.action == StatusPopoverAction::ConnectWifi("Escritorio".into()))
+            .unwrap()
+            .rect;
+        ctrl.on_left_mouse_down(wifi_btn.center_x(), wifi_btn.center_y(), Modifiers::NONE);
+        assert_eq!(mock.state.lock().connected_wifi_ssids, vec!["Escritorio"]);
+
+        // 3. Click Battery icon -> switches to Battery popover and changes power plan
+        let bat_rect = ctrl
+            .last_status_bar
+            .as_ref()
+            .unwrap()
+            .item(StatusItemKind::Battery)
+            .unwrap()
+            .rect;
+        ctrl.on_left_mouse_down(bat_rect.center_x(), bat_rect.center_y(), Modifiers::NONE);
+        assert_eq!(ctrl.status_bar.active_popover_kind(), Some(StatusPopoverKind::Battery));
+        let _ = ctrl.tick_and_build_scene(0.2);
+
+        let saver_btn = ctrl
+            .last_scene
+            .as_ref()
+            .unwrap()
+            .status_popover
+            .as_ref()
+            .unwrap()
+            .buttons
+            .iter()
+            .find(|b| b.action == StatusPopoverAction::SelectPowerPlan("plan:saver".into()))
+            .unwrap()
+            .rect;
+        ctrl.on_left_mouse_down(saver_btn.center_x(), saver_btn.center_y(), Modifiers::NONE);
+        assert!(mock
+            .state
+            .lock()
+            .power_plans
+            .iter()
+            .any(|p| p.id == "plan:saver" && p.active));
+
+        // 4. Escape dismisses the popover cleanly
+        assert!(ctrl.on_key(MenuKey::Escape));
+        assert!(!ctrl.status_bar.is_popover_open());
+        assert!(mock.state.lock().opened_flyouts.is_empty());
 
         let _ = std::fs::remove_dir_all(dir);
     }

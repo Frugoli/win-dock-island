@@ -1,6 +1,7 @@
 use crate::atlas::{TextWeight, TextureAtlas};
 use crate::palette::GlassPalette;
 use bytemuck::{Pod, Zeroable};
+use crate::status_popover::{build_status_popover, StatusPopoverLayout, StatusPopoverModel};
 use crate::symbols::{battery_fill_rect, StatusSymbol, BATTERY_FILL_RADIUS};
 use dock_core::{
     top_bar_center_y, ContextMenuState, DockLayout, DockPosition, DockState, MenuEntry, Rect,
@@ -53,11 +54,15 @@ pub struct SpriteInstance {
 pub enum StatusItemKind {
     /// Hidden notification-area icons (Win+B).
     TrayOverflow,
-    /// Network, volume and battery open Windows 11 Quick Settings (Win+A), like the taskbar.
+    /// Network (Wi-Fi / Ethernet) popover.
     Network,
+    /// Sound (Volume + output devices) popover.
     Volume,
+    /// Battery charge & power plan popover.
     Battery,
-    /// Date and time: Notification Center and calendar (Win+N).
+    /// macOS-style Control Center (Bluetooth, Project, Night Light, quick toggles).
+    ControlCenter,
+    /// Date, time, interactive calendar, and Windows Notification Center.
     Clock,
 }
 
@@ -96,10 +101,12 @@ pub struct StatusItem {
 /// screen's right edge on the top bar's center line (aligned with the Dynamic Island).
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatusBarScene {
-    /// Left to right: Tray, Network, Volume, Battery, Clock.
+    /// Left to right: Tray, Network, Volume, Battery, Control Center, Clock.
     pub items: Vec<StatusItem>,
     pub battery: Option<BatteryIndicator>,
     pub hovered: Option<StatusItemKind>,
+    /// Status icon whose native macOS popover is currently open.
+    pub active: Option<StatusItemKind>,
 }
 
 /// Horizontal padding inside an icon-only status item.
@@ -145,6 +152,7 @@ impl StatusBarScene {
                 + StatusSymbol::BatteryOutline.size().0;
             specs.push((StatusItemKind::Battery, width, Some(StatusSymbol::BatteryOutline), Some(label)));
         }
+        specs.push(icon_item(StatusItemKind::ControlCenter, StatusSymbol::ControlCenter));
         let clock_w = atlas
             .measure_text(&content.clock_text, STATUS_FONT_PX, TextWeight::Regular)
             .ceil()
@@ -168,6 +176,7 @@ impl StatusBarScene {
             items,
             battery: content.battery,
             hovered: None,
+            active: None,
         };
         scene.hovered = cursor.and_then(|(px, py)| scene.hit_test(px, py));
         scene
@@ -322,6 +331,7 @@ pub struct DockScene {
     pub tooltip: Option<(String, Rect)>,
     pub stack_popup: Option<StackPopupLayout>,
     pub context_menu: Option<ContextMenuLayout>,
+    pub status_popover: Option<StatusPopoverLayout>,
     pub window_preview: Option<WindowPreviewPopup>,
     /// A menu or Stack is open: a near-invisible full-screen backdrop is drawn so that a click
     /// anywhere hits the overlay and dismisses it (macOS / Win11 menu behaviour).
@@ -604,7 +614,7 @@ fn snap(v: f32, scale: f32) -> f32 {
 /// Draws `text` tinted with `color`. `anchor_x` is the left/center/right edge per `align`.
 /// Returns the drawn width in logical pixels.
 #[allow(clippy::too_many_arguments)]
-fn push_text(
+pub(crate) fn push_text(
     sprites: &mut Vec<SpriteInstance>,
     atlas: &mut TextureAtlas,
     text: &str,
@@ -672,7 +682,7 @@ fn push_label_sprite(
 
 /// Draws `symbol` with its left edge at `x`, vertically centered on `center_y`. Returns its
 /// logical width (0 when it could not be rasterized).
-fn push_symbol(
+pub(crate) fn push_symbol(
     sprites: &mut Vec<SpriteInstance>,
     atlas: &mut TextureAtlas,
     symbol: StatusSymbol,
@@ -714,7 +724,13 @@ fn push_status_bar(
     let text = palette.text_rgba;
     for item in &bar.items {
         let mut fill = palette.popup_bg_rgba;
-        if bar.hovered == Some(item.kind) {
+        if bar.active == Some(item.kind) {
+            let shift = if is_dark { 0.16 } else { -0.11 };
+            for c in &mut fill[..3] {
+                *c = (*c + shift).clamp(0.0, 1.0);
+            }
+            fill[3] = (fill[3] + 0.14).min(1.0);
+        } else if bar.hovered == Some(item.kind) {
             let shift = if is_dark { 0.10 } else { -0.07 };
             for c in &mut fill[..3] {
                 *c = (*c + shift).clamp(0.0, 1.0);
@@ -784,7 +800,7 @@ fn push_status_bar(
     }
 }
 
-fn solid(rect: Rect, color: [f32; 4], radius: f32, white_uv: [f32; 4]) -> SpriteInstance {
+pub(crate) fn solid(rect: Rect, color: [f32; 4], radius: f32, white_uv: [f32; 4]) -> SpriteInstance {
     SpriteInstance {
         rect: [rect.x, rect.y, rect.width, rect.height],
         uv_rect: white_uv,
@@ -794,7 +810,7 @@ fn solid(rect: Rect, color: [f32; 4], radius: f32, white_uv: [f32; 4]) -> Sprite
 }
 
 /// macOS vibrant panel (menus, Stack grid, previews): fill + hairline rim + soft shadow.
-fn panel(rect: Rect, color: [f32; 4], radius: f32, shadow_pad: f32, rim: f32, white_uv: [f32; 4]) -> SpriteInstance {
+pub(crate) fn panel(rect: Rect, color: [f32; 4], radius: f32, shadow_pad: f32, rim: f32, white_uv: [f32; 4]) -> SpriteInstance {
     SpriteInstance {
         rect: [
             rect.x - shadow_pad,
@@ -815,18 +831,18 @@ fn with_alpha(mut c: [f32; 4], mul: f32) -> [f32; 4] {
 
 /// macOS menu colour scheme derived from the Dock palette.
 #[derive(Debug, Clone, Copy)]
-struct MenuColors {
-    panel: [f32; 4],
-    rim: f32,
-    text: [f32; 4],
-    disabled: [f32; 4],
-    header: [f32; 4],
-    separator: [f32; 4],
-    highlight: [f32; 4],
-    highlight_text: [f32; 4],
+pub(crate) struct MenuColors {
+    pub panel: [f32; 4],
+    pub rim: f32,
+    pub text: [f32; 4],
+    pub disabled: [f32; 4],
+    pub header: [f32; 4],
+    pub separator: [f32; 4],
+    pub highlight: [f32; 4],
+    pub highlight_text: [f32; 4],
 }
 
-fn menu_colors(is_dark: bool, palette: &GlassPalette) -> MenuColors {
+pub(crate) fn menu_colors(is_dark: bool, palette: &GlassPalette) -> MenuColors {
     let mut highlight = palette.accent_rgba;
     highlight[3] = 0.92;
     if is_dark {
@@ -1118,6 +1134,18 @@ pub fn build_dock_scene_with_thumbnails(
     status_bar: Option<&StatusBarScene>,
     available_thumbnails: Option<&HashSet<u64>>,
 ) -> DockScene {
+    build_dock_scene_full(state, layout, atlas, status_bar, None, available_thumbnails)
+}
+
+/// Builds a complete GPU-ready `DockScene` including an optional open status bar popover.
+pub fn build_dock_scene_full(
+    state: &DockState,
+    layout: &DockLayout,
+    atlas: &mut TextureAtlas,
+    status_bar: Option<&StatusBarScene>,
+    status_popover_model: Option<&StatusPopoverModel>,
+    available_thumbnails: Option<&HashSet<u64>>,
+) -> DockScene {
     let is_dark = state.config.is_dark(state.system_is_dark);
     let palette = GlassPalette::resolve(
         state.config.visual_preset,
@@ -1147,7 +1175,9 @@ pub fn build_dock_scene_with_thumbnails(
 
     let mut sprites = Vec::with_capacity(layout.items.len() * 2 + layout.dividers.len() + 64);
     let mut thumbnail_sprites: Vec<(u64, SpriteInstance)> = Vec::new();
-    let modal_backdrop = state.context_menu.is_some() || state.active_stack.is_some();
+    let modal_backdrop = state.context_menu.is_some()
+        || state.active_stack.is_some()
+        || status_popover_model.is_some();
 
     // 1. Glass section dividers
     for div in &layout.dividers {
@@ -1464,12 +1494,7 @@ pub fn build_dock_scene_with_thumbnails(
         })
     });
 
-    // 7. Top-right status icons (Tray, Network, Volume, Battery, Clock), each on its own
-    if let Some(bar) = status_bar {
-        push_status_bar(&mut sprites, atlas, bar, &palette, &colors, is_dark, white_uv);
-    }
-
-    // 8. Context menu (drawn last so it sits above everything) + click-catching backdrop
+    // 7. Click-catching backdrop when a modal menu/stack/popover is open
     if modal_backdrop {
         sprites.push(solid(
             Rect::new(0.0, 0.0, layout.screen_width, layout.screen_height),
@@ -1478,6 +1503,28 @@ pub fn build_dock_scene_with_thumbnails(
             white_uv,
         ));
     }
+
+    // 8. Top-right status icons (drawn above the backdrop so switching popovers takes 1 click)
+    if let Some(bar) = status_bar {
+        push_status_bar(&mut sprites, atlas, bar, &palette, &colors, is_dark, white_uv);
+    }
+
+    // 9. Open status bar popover (Network, Sound, Battery, Control Center, Calendar)
+    let status_popover = status_popover_model.map(|model| {
+        build_status_popover(
+            &mut sprites,
+            atlas,
+            layout.screen_width,
+            layout.screen_height,
+            model,
+            &palette,
+            &colors,
+            is_dark,
+            white_uv,
+        )
+    });
+
+    // 10. Context menu (drawn last so it sits above everything)
     let context_menu = state
         .context_menu
         .as_ref()
@@ -1491,6 +1538,7 @@ pub fn build_dock_scene_with_thumbnails(
         tooltip,
         stack_popup,
         context_menu,
+        status_popover,
         window_preview,
         modal_backdrop,
     }
@@ -2023,6 +2071,7 @@ mod tests {
                 StatusItemKind::Network,
                 StatusItemKind::Volume,
                 StatusItemKind::Battery,
+                StatusItemKind::ControlCenter,
                 StatusItemKind::Clock,
             ]
         );
@@ -2058,7 +2107,7 @@ mod tests {
             clock_text: "15:30".into(),
         };
         let bar = StatusBarScene::build(1920.0, 8.0, desktop.clone(), &atlas, None);
-        assert_eq!(bar.items.len(), 3);
+        assert_eq!(bar.items.len(), 4);
         assert!(bar.item(StatusItemKind::Battery).is_none());
         assert!(bar.item(StatusItemKind::Volume).is_none());
         assert_eq!(bar.hovered, None);
@@ -2098,6 +2147,7 @@ mod tests {
             StatusSymbol::Speaker { waves: 2 },
             StatusSymbol::BatteryOutline,
             StatusSymbol::Bolt,
+            StatusSymbol::ControlCenter,
         ] {
             assert!(atlas.contains(&symbol.atlas_key()), "{symbol:?} not rasterized");
         }
