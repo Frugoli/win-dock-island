@@ -222,6 +222,13 @@ impl TaskbarGuard {
         self.taskbar_hidden
     }
 
+    /// Drops the cached work-area inset so the next [`Self::apply`] re-registers AppBar
+    /// reservations with Explorer (e.g. after `TaskbarCreated` or early-logon shell startup).
+    pub fn invalidate_work_area_cache(&mut self) {
+        self.work_area_applied = false;
+        self.last_inset = None;
+    }
+
     pub fn restore_now(&mut self) {
         if self.work_area_applied {
             if let Err(err) = self.bridge.restore_work_area() {

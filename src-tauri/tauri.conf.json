@@ -11,26 +11,7 @@
   },
   "app": {
     "withGlobalTauri": false,
-    "windows": [
-      {
-        "label": "main",
-        "title": "Win Dock Island",
-        "width": 620,
-        "height": 540,
-        "transparent": true,
-        "decorations": false,
-        "shadow": false,
-        "resizable": false,
-        "maximizable": false,
-        "minimizable": false,
-        "closable": true,
-        "skipTaskbar": true,
-        "alwaysOnTop": true,
-        "visible": true,
-        "focus": false,
-        "dragDropEnabled": false
-      }
-    ],
+    "windows": [],
     "security": {
       "csp": null
     }

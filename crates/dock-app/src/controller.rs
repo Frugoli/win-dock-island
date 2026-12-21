@@ -255,6 +255,17 @@ impl DockController {
         config_path: PathBuf,
         exe_path: String,
     ) -> Self {
+        Self::new_with_options(os, config, config_path, exe_path, false, false)
+    }
+
+    pub fn new_with_options(
+        os: Arc<dyn OsBridge>,
+        config: DockConfig,
+        config_path: PathBuf,
+        exe_path: String,
+        top_bar_requested: bool,
+        defer_initial_autostart: bool,
+    ) -> Self {
         let metrics = os.screen_metrics();
         let mut state = DockState::new(config, metrics.width, metrics.height);
         state.system_is_dark = os.is_system_dark_mode();
@@ -262,6 +273,10 @@ impl DockController {
         let (settings_tx, settings_rx) = unbounded();
         let mut atlas = TextureAtlas::new(2048, 2048);
         atlas.set_text_scale(metrics.dpi_scale.max(1.0));
+        // When the runtime defers initial autostart sync until after the first frame, mark the
+        // initial value as applied so startup does not block on COM Task Scheduler I/O before
+        // the Dock is visible; subsequent user toggles still apply immediately.
+        let initial_autostart = defer_initial_autostart.then_some(state.config.start_with_windows);
         let mut ctrl = Self {
             os: os.clone(),
             state,
@@ -282,7 +297,7 @@ impl DockController {
             defer_os_policies: false,
             os_policy_dirty: false,
             overlay_hwnd: None,
-            top_bar_requested: false,
+            top_bar_requested,
             pending_restore_taskbar: false,
             press: None,
             menu_press: false,
@@ -299,7 +314,7 @@ impl DockController {
             icons_dirty: true,
             poll_timings: PollTimings::new(),
             save_pending: None,
-            applied_autostart: None,
+            applied_autostart: initial_autostart,
             applied_corner_rounding: None,
             icons_dark: None,
             menu_has_focus: false,
@@ -307,8 +322,10 @@ impl DockController {
             focus_moved_by_action: false,
             focus_request: FocusRequest::None,
         };
-        ctrl.resolve_pinned_shortcuts();
+        // Hide the native taskbar and reserve the work area first, before any shortcut COM I/O,
+        // recycle-bin query or icon extraction runs.
         ctrl.apply_os_policies();
+        ctrl.resolve_pinned_shortcuts();
         ctrl.poll_os_state();
         let _ = ctrl.tick_and_build_scene(0.0);
         ctrl
@@ -395,6 +412,16 @@ impl DockController {
 
     pub fn top_bar_requested(&self) -> bool {
         self.top_bar_requested
+    }
+
+    /// Re-enforces native taskbar hiding and re-registers work-area AppBar reservations after
+    /// Explorer starts/restarts (`TaskbarCreated`) or an early-logon shell race.
+    pub fn reapply_after_shell_event(&mut self) {
+        if self.state.config.hide_native_taskbar {
+            let _ = self.os.set_native_taskbar_hidden(true);
+        }
+        self.taskbar_guard.invalidate_work_area_cache();
+        self.apply_os_policies();
     }
 
     pub fn request_restore_taskbar(&mut self) {
@@ -2482,6 +2509,47 @@ mod tests {
         let changed_21s = ctrl.poll_os_state_scheduled(base + Duration::from_secs(21), false);
         assert!(changed_21s);
         assert_eq!(ctrl.state.recycle_bin.item_count, 3);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reapply_after_shell_event_re_hides_taskbar_and_re_registers_work_area() {
+        let (mut ctrl, mock, dir) = make_controller();
+        let calls_before = mock.state.lock().set_work_area_calls;
+        mock.state.lock().taskbar_hidden = false;
+
+        ctrl.reapply_after_shell_event();
+
+        assert!(mock.state.lock().taskbar_hidden);
+        assert_eq!(mock.state.lock().set_work_area_calls, calls_before + 1);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn new_with_options_defers_initial_autostart_until_user_toggles() {
+        let mock = Arc::new(MockOsBridge::new());
+        let dir = std::env::temp_dir().join(format!(
+            "dock_ctrl_defer_auto_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let mut ctrl = DockController::new_with_options(
+            mock.clone(),
+            DockConfig::default(),
+            dir.join("config.toml"),
+            r"C:\Program Files\Win Dock Island\Win Dock Island.exe".into(),
+            true,
+            true,
+        );
+        assert_eq!(mock.state.lock().set_autostart_calls, 0);
+        assert!(ctrl.top_bar_requested());
+
+        // User toggling autostart later still applies immediately.
+        ctrl.state.config.start_with_windows = !ctrl.state.config.start_with_windows;
+        ctrl.apply_os_policies();
+        assert_eq!(mock.state.lock().set_autostart_calls, 1);
 
         let _ = std::fs::remove_dir_all(dir);
     }

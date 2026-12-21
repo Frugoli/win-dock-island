@@ -1,5 +1,6 @@
 #[cfg(windows)]
 pub mod appbar;
+pub mod autostart;
 #[cfg(windows)]
 pub mod flyouts;
 #[cfg(windows)]

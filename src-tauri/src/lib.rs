@@ -234,6 +234,62 @@ fn migrate_previous_settings(app: &AppHandle, target: &Path) {
     }
 }
 
+/// Maximum time WebView2 creation waits for the Dock to render its initial frame on startup
+/// so `msedgewebview2.exe` cold boot does not contend with Dock initialization and taskbar hiding.
+const DOCK_READY_WAIT: Duration = Duration::from_millis(2_500);
+
+fn create_main_window(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+    if main_window(app).is_some() {
+        return Ok(());
+    }
+    let window = tauri::WebviewWindowBuilder::new(
+        app,
+        "main",
+        tauri::WebviewUrl::App("index.html".into()),
+    )
+    .title("Win Dock Island")
+    .inner_size(620.0, 540.0)
+    .transparent(true)
+    .decorations(false)
+    .shadow(false)
+    .resizable(false)
+    .maximizable(false)
+    .minimizable(false)
+    .closable(true)
+    .skip_taskbar(true)
+    .always_on_top(true)
+    .visible(true)
+    .focused(false)
+    .disable_drag_drop_handler()
+    .build()?;
+
+    let state = app.state::<AppState>();
+    // Start click-through on the transparent area; the renderer turns it off over the shell.
+    win::set_click_through(&window, true);
+    win::prepare_overlay(&window);
+    display::position_window(app);
+    if state.island_enabled() {
+        // Hidden right away (no flash) when WSL is clearly down, e.g. at Windows login.
+        wsl_wait::start_island(app);
+    }
+    refresh_island_visibility(app);
+
+    #[cfg(windows)]
+    if let Some(hwnd) = win::raw_hwnd(&window) {
+        click_through::start_cursor_feed(app.clone(), hwnd, state.ignoring.clone());
+    }
+    #[cfg(not(windows))]
+    click_through::start_cursor_feed(app.clone(), 0, state.ignoring.clone());
+
+    schedule_webview_memory_target(app, true);
+
+    #[cfg(debug_assertions)]
+    if std::env::var_os("ISLAND_DEVTOOLS").is_some() {
+        window.open_devtools();
+    }
+    Ok(())
+}
+
 fn setup(app: &AppHandle, cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let settings_path = app.path().app_data_dir()?.join("island-settings.json");
     migrate_previous_settings(app, &settings_path);
@@ -267,36 +323,29 @@ fn setup(app: &AppHandle, cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     });
     let state = app.state::<AppState>();
 
-    // The Dock first: the island's position depends on whether it reserves the top strip.
+    // Start the Dock thread BEFORE creating the WebView2 window so the native taskbar is hidden
+    // and the Dock renders its first frame without waiting for msedgewebview2.exe cold startup.
     dock::sync(app);
-
-    let window = main_window(app).ok_or("janela principal ausente")?;
-    // Start click-through on the transparent area; the renderer turns it off over the shell.
-    win::set_click_through(&window, true);
-    win::prepare_overlay(&window);
-    display::position_window(app);
-    if state.island_enabled() {
-        // Hidden right away (no flash) when WSL is clearly down, e.g. at Windows login.
-        wsl_wait::start_island(app);
-    }
-    refresh_island_visibility(app);
 
     tray::create(app)?;
     sync_fullscreen_watcher(app);
     display::start_monitor_watch(app.clone());
 
-    #[cfg(windows)]
-    if let Some(hwnd) = win::raw_hwnd(&window) {
-        click_through::start_cursor_feed(app.clone(), hwnd, state.ignoring.clone());
-    }
-    #[cfg(not(windows))]
-    click_through::start_cursor_feed(app.clone(), 0, state.ignoring.clone());
-
-    schedule_webview_memory_target(app, true);
-
-    #[cfg(debug_assertions)]
-    if std::env::var_os("ISLAND_DEVTOOLS").is_some() {
-        window.open_devtools();
+    if state.island_enabled() {
+        if state.dock.is_running() {
+            let handle = app.clone();
+            std::thread::spawn(move || {
+                dock_app::embedded::wait_for_ready(DOCK_READY_WAIT);
+                let main_handle = handle.clone();
+                let _ = handle.run_on_main_thread(move || {
+                    if let Err(err) = create_main_window(&main_handle) {
+                        tracing::error!("falha ao criar janela da Dynamic Island: {err}");
+                    }
+                });
+            });
+        } else {
+            create_main_window(app)?;
+        }
     }
     Ok(())
 }
