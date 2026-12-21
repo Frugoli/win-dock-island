@@ -229,6 +229,61 @@ test('P1: createSnapshotEmitter skips unchanged idle snapshots and throttles bur
   assert.equal(burstEmitted.at(-1).tasks[0].title, 'burst-9');
 });
 
+test('I3: lightweight heartbeat avoids full snapshot emissions and omits usage oscillation', () => {
+  let fakeNow = 10_000;
+  let usageVersion = 'v1';
+  let lastUsageSent = '';
+  const messages = [];
+  const emitter = createSnapshotEmitter({
+    emitFn: (msg) => messages.push(msg),
+    throttleMs: 200,
+    heartbeatMs: 45_000,
+    heartbeatMode: 'lightweight',
+    usageHashFn: () => usageVersion,
+    onSnapshotEmitted: (h) => {
+      if (h != null) lastUsageSent = h;
+    },
+    nowFn: () => fakeNow,
+  });
+
+  const build = () => {
+    const includeUsage = usageVersion !== lastUsageSent;
+    return {
+      timestamp: new Date(fakeNow).toISOString(),
+      environment: 'wsl2',
+      hookServerOnline: true,
+      accounts: [{ id: 'claude', status: 'connected', lastUpdatedAt: new Date(fakeNow).toISOString() }],
+      tasks: [],
+      ...(includeUsage ? { usage: { generatedAt: new Date(fakeNow).toISOString(), totalCostUSD: 1.5 } } : {}),
+    };
+  };
+
+  // Initial emit includes usage
+  emitter.requestEmit(build);
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].type, 'snapshot');
+  assert.ok(messages[0].data.usage);
+
+  // Next tick omits usage (same version): must NOT oscillate and re-emit a second snapshot
+  fakeNow += 5_000;
+  emitter.requestEmit(build);
+  assert.equal(messages.length, 1);
+
+  // At +45s idle: emits lightweight heartbeat instead of a full snapshot
+  fakeNow += 45_000;
+  emitter.requestEmit(build);
+  assert.equal(messages.length, 2);
+  assert.equal(messages[1].type, 'heartbeat');
+
+  // When usage version changes: emits a real snapshot again
+  fakeNow += 5_000;
+  usageVersion = 'v2';
+  emitter.requestEmit(build);
+  assert.equal(messages.length, 3);
+  assert.equal(messages[2].type, 'snapshot');
+  emitter.dispose();
+});
+
 test('P3: zero transcript/stats reads on unchanged tick and per-session model attribution', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'wdi-p3-'));
   try {

@@ -34,6 +34,22 @@ function loadInitialSettings(): IslandSettings {
   }
 }
 
+function snapshotVisualKey(snap: TelemetrySnapshot): string {
+  const accounts = snap.accounts.map(({ lastUpdatedAt: _ts, ...rest }) => rest);
+  const usage = snap.usage ? { ...snap.usage, generatedAt: undefined } : undefined;
+  return JSON.stringify({
+    environment: snap.environment,
+    wslDistro: snap.wslDistro,
+    hookServerOnline: snap.hookServerOnline,
+    accounts,
+    hiddenAccounts: snap.hiddenAccounts,
+    pinned: snap.pinned,
+    tasks: snap.tasks,
+    lastActivityAt: snap.lastActivityAt,
+    usage,
+  });
+}
+
 export function useIslandTelemetry() {
   const isDesktopApp = Boolean(window.islandAPI);
   const [liveSnapshot, setLiveSnapshot] = useState<TelemetrySnapshot | null>(null);
@@ -41,6 +57,7 @@ export function useIslandTelemetry() {
   const [settings, setSettings] = useState<IslandSettings>(loadInitialSettings);
   const [displays, setDisplays] = useState<DisplayInfo[]>([]);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const lastVisualKeyRef = useRef<string>('');
 
   useEffect(() => {
     const api = window.islandAPI;
@@ -53,8 +70,13 @@ export function useIslandTelemetry() {
       if (Array.isArray(d)) setDisplays(d);
     });
     const mergeSnapshot = (prev: TelemetrySnapshot | null, next: TelemetrySnapshot): TelemetrySnapshot => {
-      if (next.usage !== undefined || !prev?.usage) return next;
-      return { ...next, usage: prev.usage };
+      const merged = next.usage !== undefined || !prev?.usage ? next : { ...next, usage: prev.usage };
+      const key = snapshotVisualKey(merged);
+      if (prev && key === lastVisualKeyRef.current) {
+        return prev;
+      }
+      lastVisualKeyRef.current = key;
+      return merged;
     };
 
     api.getSnapshot().then((snap) => {
@@ -63,7 +85,7 @@ export function useIslandTelemetry() {
 
     const unsub = api.onTelemetry((snap) => {
       setLiveSnapshot((prev) => mergeSnapshot(prev, snap));
-      setIsRefreshing(false);
+      setIsRefreshing((r) => (r ? false : r));
     });
     const unsubSettings = api.onSettingsChanged((nextSettings) => {
       if (nextSettings) setSettings(nextSettings);

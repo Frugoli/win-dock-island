@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, animate, motion, useMotionValue, useTransform } from 'framer-motion';
 import { DisplayInfo, IslandSettings, TelemetrySnapshot, AccountCommand, CommandResult } from '../types/telemetry';
 import { useIslandInteraction } from '../hooks/useIslandInteraction';
@@ -64,7 +64,7 @@ const HOVER_W = spring(0.28, 0.3);
 const PEEK_IN = spring(0.42, 0.3);
 const PEEK_OUT = spring(0.32, 0.12);
 
-export const DynamicIsland: React.FC<DynamicIslandProps> = ({
+export const DynamicIsland: React.FC<DynamicIslandProps> = React.memo(({
   snapshot,
   settings,
   displays,
@@ -300,6 +300,34 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
     h: COLLAPSED_HEIGHT,
   };
 
+  const collapsedAnimate = useMemo(
+    () =>
+      expanded
+        ? {
+            x: '-50%',
+            opacity: 0,
+            scale: prefersReducedMotion ? 1 : 0.9,
+            y: 0,
+            filter: prefersReducedMotion ? 'blur(0px)' : 'blur(4px)',
+          }
+        : { x: '-50%', opacity: 1, scale: 1, y: 0, filter: 'blur(0px)' },
+    [expanded, prefersReducedMotion]
+  );
+
+  const expandedAnimate = useMemo(
+    () =>
+      expanded
+        ? { x: '-50%', opacity: 1, scale: 1, y: 0, filter: 'blur(0px)' }
+        : {
+            x: '-50%',
+            opacity: 0,
+            scale: prefersReducedMotion ? 1 : 0.96,
+            y: prefersReducedMotion ? 0 : -6,
+            filter: prefersReducedMotion ? 'blur(0px)' : 'blur(6px)',
+          },
+    [expanded, prefersReducedMotion]
+  );
+
   return (
     <div className="w-full flex justify-center pt-5 pointer-events-none">
       <motion.div
@@ -324,17 +352,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
         <motion.div
           ref={collapsedLayerRef}
           initial={false}
-          animate={
-            expanded
-              ? {
-                  x: '-50%',
-                  opacity: 0,
-                  scale: prefersReducedMotion ? 1 : 0.9,
-                  y: 0,
-                  filter: prefersReducedMotion ? 'blur(0px)' : 'blur(4px)',
-                }
-              : { x: '-50%', opacity: 1, scale: 1, y: 0, filter: 'blur(0px)' }
-          }
+          animate={collapsedAnimate}
           transition={
             genie.genieActive
               ? { duration: 0 }
@@ -407,17 +425,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
           ref={expandedLayerRef}
           data-open={expanded ? 'true' : 'false'}
           initial={false}
-          animate={
-            expanded
-              ? { x: '-50%', opacity: 1, scale: 1, y: 0, filter: 'blur(0px)' }
-              : {
-                  x: '-50%',
-                  opacity: 0,
-                  scale: prefersReducedMotion ? 1 : 0.96,
-                  y: prefersReducedMotion ? 0 : -6,
-                  filter: prefersReducedMotion ? 'blur(0px)' : 'blur(6px)',
-                }
-          }
+          animate={expandedAnimate}
           transition={
             genie.genieActive
               ? { duration: 0 }
@@ -512,4 +520,4 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
       )}
     </div>
   );
-};
+});

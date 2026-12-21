@@ -121,7 +121,9 @@ function emit(obj) {
   process.stdout.write(`${JSON.stringify(obj)}\n`);
 }
 
-export function hashSnapshotContent(data) {
+const PERF_EMIT_LOG = /^(1|true|yes)$/i.test(process.env.ISLAND_PERF_EMIT || '');
+
+export function hashSnapshotContent(data, usageHash = null) {
   if (!data || typeof data !== 'object') return '';
   const stripProvider = (p) => {
     if (!p || typeof p !== 'object') return p;
@@ -129,11 +131,16 @@ export function hashSnapshotContent(data) {
     return rest;
   };
   const { timestamp, accounts: accountList, usage, ...rest } = data;
-  const canonicalUsage = usage && typeof usage === 'object' ? { ...usage, generatedAt: undefined } : undefined;
+  const canonicalUsage =
+    usageHash != null
+      ? usageHash
+      : usage && typeof usage === 'object'
+        ? { ...usage, generatedAt: undefined }
+        : undefined;
   const canonical = JSON.stringify({
     ...rest,
     accounts: Array.isArray(accountList) ? accountList.map(stripProvider) : accountList,
-    ...(canonicalUsage ? { usage: canonicalUsage } : {}),
+    ...(canonicalUsage !== undefined ? { usage: canonicalUsage } : {}),
   });
   return crypto.createHash('sha1').update(canonical).digest('hex');
 }
@@ -142,6 +149,9 @@ export function createSnapshotEmitter({
   emitFn,
   throttleMs = EMIT_THROTTLE_MS,
   heartbeatMs = HEARTBEAT_MS,
+  heartbeatMode = 'snapshot',
+  usageHashFn = null,
+  onSnapshotEmitted = null,
   nowFn = Date.now,
 }) {
   let lastHash = null;
@@ -154,7 +164,8 @@ export function createSnapshotEmitter({
     const data = builder();
     if (!data) return false;
     const now = nowFn();
-    const hash = hashSnapshotContent(data);
+    const usageHash = typeof usageHashFn === 'function' ? usageHashFn() : null;
+    const hash = hashSnapshotContent(data, usageHash);
     const changed = hash !== lastHash;
     const heartbeatDue = lastEmitAt === 0 || now - lastEmitAt >= heartbeatMs;
 
@@ -162,8 +173,23 @@ export function createSnapshotEmitter({
       return false;
     }
 
-    lastHash = hash;
     lastEmitAt = now;
+    if (!changed && !forceEmit && heartbeatMode === 'lightweight') {
+      if (PERF_EMIT_LOG) {
+        process.stderr.write(`[collector:emit] ${new Date(now).toISOString()} heartbeat\n`);
+      }
+      emitFn({ type: 'heartbeat', timestamp: data.timestamp ?? new Date(now).toISOString() });
+      return true;
+    }
+
+    lastHash = hash;
+    if (PERF_EMIT_LOG) {
+      const reason = forceEmit ? 'forced' : changed ? 'changed' : 'heartbeat-snapshot';
+      process.stderr.write(`[collector:emit] ${new Date(now).toISOString()} snapshot (${reason})\n`);
+    }
+    if (typeof onSnapshotEmitted === 'function') {
+      onSnapshotEmitted(usageHash);
+    }
     emitFn({ type: 'snapshot', data });
     return true;
   };
@@ -276,9 +302,6 @@ function buildSnapshotData() {
   const usageHash = usageLedger.getVersionHash();
   const includeUsage = usageHash !== lastEmittedUsageHash;
   const usage = includeUsage ? usageLedger.getSummary() : undefined;
-  if (includeUsage) {
-    lastEmittedUsageHash = usageHash;
-  }
   return {
     timestamp: new Date().toISOString(),
     environment: isWsl ? 'wsl2' : 'linux',
@@ -302,7 +325,16 @@ function buildSnapshotData() {
   };
 }
 
-const snapshotEmitter = createSnapshotEmitter({ emitFn: emit });
+const snapshotEmitter = createSnapshotEmitter({
+  emitFn: emit,
+  heartbeatMode: 'lightweight',
+  usageHashFn: () => usageLedger.getVersionHash(),
+  onSnapshotEmitted: (usageHash) => {
+    if (usageHash != null) {
+      lastEmittedUsageHash = usageHash;
+    }
+  },
+});
 
 function emitCurrentSnapshot({ forceEmit = false } = {}) {
   if (!collectedOnce) return;
