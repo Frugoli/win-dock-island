@@ -1,10 +1,5 @@
 import { useEffect, useState } from 'react';
 
-function readPrefersReducedMotion(): boolean {
-  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
-  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-}
-
 function readDocumentHidden(): boolean {
   if (typeof document === 'undefined') return false;
   return Boolean(document.hidden);
@@ -13,12 +8,15 @@ function readDocumentHidden(): boolean {
 /**
  * Low-frequency stepped animation clock driven by `setInterval` rather than CSS infinite
  * animations. Avoids waking Chromium's compositor at monitor refresh rate (e.g. 159 Hz) for
- * tiny ambient indicators. Automatically stops when disabled, hidden, or under reduced motion.
+ * tiny ambient indicators. Automatically stops when disabled or hidden.
+ *
+ * The OS `prefers-reduced-motion` flag is deliberately not used (same rule as
+ * `useIslandInteraction`): WebView2 raises it whenever Windows "Animation effects" is off, which
+ * froze the equalizer, the waiting pulse and the activity halo, the cues that an agent is working.
  */
 export function useSteppedTicker(fps: number, enabled: boolean): number {
   const [step, setStep] = useState(0);
   const [docHidden, setDocHidden] = useState(readDocumentHidden);
-  const [reducedMotion, setReducedMotion] = useState(readPrefersReducedMotion);
 
   useEffect(() => {
     if (typeof document === 'undefined') return;
@@ -27,15 +25,7 @@ export function useSteppedTicker(fps: number, enabled: boolean): number {
     return () => document.removeEventListener('visibilitychange', onVis);
   }, []);
 
-  useEffect(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
-    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
-    const onChange = (e: MediaQueryListEvent) => setReducedMotion(e.matches);
-    mq.addEventListener?.('change', onChange);
-    return () => mq.removeEventListener?.('change', onChange);
-  }, []);
-
-  const shouldRun = enabled && !docHidden && !reducedMotion && fps > 0;
+  const shouldRun = enabled && !docHidden && fps > 0;
 
   useEffect(() => {
     if (!shouldRun) return;
