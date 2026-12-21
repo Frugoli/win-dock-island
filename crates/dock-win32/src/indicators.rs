@@ -77,6 +77,12 @@ impl IndicatorPoller {
     pub fn volume(&self) -> Option<VolumeStatus> {
         self.snapshot.lock().volume
     }
+
+    /// Updates the cached volume immediately after a user slider/mute change so the top-bar
+    /// icon never waits for the 1 s background poll or briefly snaps back.
+    pub fn set_volume_snapshot(&self, volume: VolumeStatus) {
+        self.snapshot.lock().volume = Some(volume);
+    }
 }
 
 impl Drop for IndicatorPoller {

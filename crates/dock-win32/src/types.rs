@@ -478,6 +478,51 @@ impl VolumeStatus {
     }
 }
 
+/// An active audio playback endpoint (speakers, headphones, HDMI monitor, ...).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioOutputDevice {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+/// A visible Wi-Fi network from the Windows WLAN service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WifiNetwork {
+    pub ssid: String,
+    pub signal_percent: u8,
+    pub secured: bool,
+    pub connected: bool,
+    pub has_profile: bool,
+}
+
+/// Snapshot of network state and visible Wi-Fi networks for the Network popover.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetworkDetails {
+    pub status: NetworkStatus,
+    /// Connected Wi-Fi SSID or active adapter friendly name.
+    pub active_name: Option<String>,
+    /// True when the PC has at least one wireless interface.
+    pub has_wifi_adapter: bool,
+    pub wifi_networks: Vec<WifiNetwork>,
+}
+
+/// A Windows power scheme (Balanced, Power Saver, High Performance, ...).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PowerPlan {
+    pub id: String,
+    pub name: String,
+    pub active: bool,
+}
+
+/// Battery telemetry and Windows power plans for the Battery popover.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PowerDetails {
+    pub status: PowerStatus,
+    pub remaining_secs: Option<u32>,
+    pub plans: Vec<PowerPlan>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayIconInfo {
     pub id: String,

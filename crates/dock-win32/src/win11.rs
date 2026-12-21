@@ -7,8 +7,8 @@ use crate::appbar;
 use crate::error::{OsError, OsResult};
 use crate::jumplist::{self, KnownCategory, ShellLinkData};
 use crate::types::{
-    NetworkStatus, PowerStatus, RgbaImage, ScreenMetrics, StatusFlyout, StatusFlyoutAnchor,
-    TrayIconInfo, VolumeStatus, WindowsShortcut,
+    AudioOutputDevice, NetworkDetails, NetworkStatus, PowerDetails, PowerStatus, RgbaImage,
+    ScreenMetrics, StatusFlyout, StatusFlyoutAnchor, TrayIconInfo, VolumeStatus, WindowsShortcut,
 };
 use dock_core::{
     JumpList, JumpListEntry, Rect, RecycleBinStatus, ShellCommand, WindowCommand, WindowInfo,
@@ -54,7 +54,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_A,
-    VK_B, VK_D, VK_LCONTROL, VK_LWIN, VK_N, VK_S, VK_TAB, VK_W,
+    VK_B, VK_D, VK_LCONTROL, VK_LWIN, VK_N, VK_P, VK_S, VK_TAB, VK_W,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::Shell::{
@@ -824,6 +824,61 @@ impl OsBridge for Win11Bridge {
 
     fn query_volume_status(&self) -> Option<VolumeStatus> {
         self.indicators.volume()
+    }
+
+    fn set_volume_percent(&self, percent: u8) -> OsResult<()> {
+        let pct = percent.min(100);
+        crate::status_actions::set_master_volume(pct)?;
+        let prev_muted = self.indicators.volume().is_some_and(|v| v.muted);
+        self.indicators.set_volume_snapshot(VolumeStatus {
+            percent: pct,
+            muted: if pct > 0 { false } else { prev_muted },
+        });
+        Ok(())
+    }
+
+    fn set_volume_muted(&self, muted: bool) -> OsResult<()> {
+        crate::status_actions::set_master_mute(muted)?;
+        let pct = self.indicators.volume().map(|v| v.percent).unwrap_or(50);
+        self.indicators
+            .set_volume_snapshot(VolumeStatus { percent: pct, muted });
+        Ok(())
+    }
+
+    fn list_audio_outputs(&self) -> Vec<AudioOutputDevice> {
+        crate::status_actions::list_audio_outputs()
+    }
+
+    fn set_default_audio_output(&self, device_id: &str) -> OsResult<()> {
+        crate::status_actions::set_default_audio_output(device_id)
+    }
+
+    fn query_network_details(&self, trigger_scan: bool) -> NetworkDetails {
+        crate::status_actions::query_network_details(self.indicators.network(), trigger_scan)
+    }
+
+    fn connect_wifi(&self, ssid: &str) -> OsResult<()> {
+        if !crate::status_actions::connect_wifi_saved(ssid)? {
+            let _ = self.open_uri("ms-settings:network-wifi");
+        }
+        Ok(())
+    }
+
+    fn disconnect_wifi(&self) -> OsResult<()> {
+        crate::status_actions::disconnect_wifi()
+    }
+
+    fn query_power_details(&self) -> PowerDetails {
+        crate::status_actions::query_power_details(self.query_power_status())
+    }
+
+    fn set_power_plan(&self, plan_id: &str) -> OsResult<()> {
+        crate::status_actions::set_power_plan(plan_id)
+    }
+
+    fn trigger_project_menu(&self) -> OsResult<()> {
+        send_chord(&[VK_LWIN, VK_P]);
+        Ok(())
     }
 
     fn list_tray_icons(&self) -> Vec<TrayIconInfo> {
