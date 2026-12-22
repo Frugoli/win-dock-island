@@ -1298,7 +1298,8 @@ pub fn build_dock_scene_full(
 
     // 6. Live Window Preview popup cards next to the hovered running app
     let window_preview = state.preview_item_id.as_ref().and_then(|item_id| {
-        if state.context_menu.is_some() || state.active_stack.is_some() {
+        // Thumbnails are drawn after every other sprite: they would cover any popup.
+        if modal_backdrop {
             return None;
         }
         let idx = state.items.iter().position(|it| &it.id == item_id)?;

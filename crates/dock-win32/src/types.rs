@@ -496,6 +496,34 @@ pub struct WifiNetwork {
     pub has_profile: bool,
 }
 
+/// Whether Windows let us list the Wi-Fi networks around.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WifiListAccess {
+    #[default]
+    Available,
+    /// Windows 11 24H2+ refuses the list while location access is off for desktop apps.
+    LocationDenied,
+    /// The Wi-Fi radio is turned off (airplane mode or the Wi-Fi switch).
+    RadioOff,
+    /// Any other error of the WLAN service.
+    Unavailable,
+}
+
+impl WifiListAccess {
+    /// Maps the return code of `WlanGetAvailableNetworkList`.
+    pub fn from_wlan_code(code: u32) -> Self {
+        const ERROR_SUCCESS: u32 = 0;
+        const ERROR_ACCESS_DENIED: u32 = 5;
+        const ERROR_NDIS_DOT11_POWER_STATE_INVALID: u32 = 0x8034_2002;
+        match code {
+            ERROR_SUCCESS => Self::Available,
+            ERROR_ACCESS_DENIED => Self::LocationDenied,
+            ERROR_NDIS_DOT11_POWER_STATE_INVALID => Self::RadioOff,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
 /// Snapshot of network state and visible Wi-Fi networks for the Network popover.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NetworkDetails {
@@ -505,6 +533,8 @@ pub struct NetworkDetails {
     /// True when the PC has at least one wireless interface.
     pub has_wifi_adapter: bool,
     pub wifi_networks: Vec<WifiNetwork>,
+    /// Why `wifi_networks` is empty when Windows refused to list them.
+    pub wifi_access: WifiListAccess,
 }
 
 /// A Windows power scheme (Balanced, Power Saver, High Performance, ...).
@@ -677,6 +707,14 @@ mod tests {
 
         let v = |percent| VolumeStatus { percent, muted: false }.waves();
         assert_eq!((v(0), v(20), v(50), v(100)), (0, 1, 2, 3));
+    }
+
+    #[test]
+    fn wifi_list_errors_are_told_apart() {
+        assert_eq!(WifiListAccess::from_wlan_code(0), WifiListAccess::Available);
+        assert_eq!(WifiListAccess::from_wlan_code(5), WifiListAccess::LocationDenied);
+        assert_eq!(WifiListAccess::from_wlan_code(0x8034_2002), WifiListAccess::RadioOff);
+        assert_eq!(WifiListAccess::from_wlan_code(1062), WifiListAccess::Unavailable);
     }
 
     #[test]

@@ -6,8 +6,8 @@
 //! Audio calls go through system services and can stall for a moment, so they run on this
 //! thread and the bridge only reads the last snapshot (never blocks the Dock).
 
+use crate::indicator_snapshot::IndicatorSnapshot;
 use crate::types::{NetworkStatus, VolumeStatus};
-use parking_lot::Mutex;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -36,16 +36,9 @@ const TICK: Duration = Duration::from_millis(250);
 /// VPN/virtual adapters lose to a physical one, like the underlying Wi-Fi icon on Windows 11.
 const VIRTUAL_METRIC_PENALTY: u64 = 100_000;
 
-#[derive(Debug, Clone, Copy, Default)]
-struct Snapshot {
-    network: NetworkStatus,
-    volume: Option<VolumeStatus>,
-}
-
 /// Owns the background thread; dropping it stops the thread at its next tick.
 pub struct IndicatorPoller {
-    snapshot: Arc<Mutex<Snapshot>>,
-    ready: Arc<AtomicBool>,
+    snapshot: Arc<IndicatorSnapshot>,
     stop: Arc<AtomicBool>,
 }
 
@@ -53,35 +46,51 @@ impl IndicatorPoller {
     /// Spawns the background polling thread without blocking the caller so Dock startup never
     /// stalls waiting for Core Audio or WLAN services on a cold Windows boot.
     pub fn start() -> Self {
-        let snapshot = Arc::new(Mutex::new(Snapshot::default()));
-        let ready = Arc::new(AtomicBool::new(false));
+        let snapshot = Arc::new(IndicatorSnapshot::default());
         let stop = Arc::new(AtomicBool::new(false));
-        let (shared, ready_flag, flag) = (snapshot.clone(), ready.clone(), stop.clone());
+        let (shared, flag) = (snapshot.clone(), stop.clone());
         if let Err(err) = std::thread::Builder::new()
             .name("dock-indicators".into())
-            .spawn(move || run(shared, ready_flag, flag))
+            .spawn(move || run(shared, flag))
         {
             tracing::warn!("could not start the status indicators thread: {err}");
         }
-        Self { snapshot, ready, stop }
+        Self { snapshot, stop }
     }
 
+    /// Whether network and volume were both read at least once.
     pub fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::Acquire)
+        self.snapshot.is_ready()
     }
 
     pub fn network(&self) -> NetworkStatus {
-        self.snapshot.lock().network
+        self.snapshot.network()
     }
 
     pub fn volume(&self) -> Option<VolumeStatus> {
-        self.snapshot.lock().volume
+        self.snapshot.volume()
     }
 
     /// Updates the cached volume immediately after a user slider/mute change so the top-bar
     /// icon never waits for the 1 s background poll or briefly snaps back.
     pub fn set_volume_snapshot(&self, volume: VolumeStatus) {
-        self.snapshot.lock().volume = Some(volume);
+        self.snapshot.set_volume(Some(volume));
+    }
+
+    /// Reads the default output device right now (after switching it). May block: never call it
+    /// on the Dock's UI thread. COM must be initialized on the calling thread.
+    pub fn refresh_volume(&self) -> Option<VolumeStatus> {
+        let volume = AudioReader::default().read();
+        self.snapshot.set_volume(volume);
+        volume
+    }
+
+    /// Reads the primary connection right now (after connecting or disconnecting). May block,
+    /// like [`Self::refresh_volume`].
+    pub fn refresh_network(&self) -> NetworkStatus {
+        let network = read_network(&mut WlanReader::default());
+        self.snapshot.set_network(network);
+        network
     }
 }
 
@@ -91,7 +100,7 @@ impl Drop for IndicatorPoller {
     }
 }
 
-fn run(shared: Arc<Mutex<Snapshot>>, ready: Arc<AtomicBool>, stop: Arc<AtomicBool>) {
+fn run(shared: Arc<IndicatorSnapshot>, stop: Arc<AtomicBool>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
@@ -103,16 +112,13 @@ fn run(shared: Arc<Mutex<Snapshot>>, ready: Arc<AtomicBool>, stop: Arc<AtomicBoo
         while !stop.load(Ordering::SeqCst) {
             let now = Instant::now();
             if now >= next_volume {
-                let volume = audio.read();
-                shared.lock().volume = volume;
+                shared.poll_volume(|| audio.read());
                 next_volume = now + VOLUME_EVERY;
             }
             if now >= next_network {
-                let network = read_network(&mut wlan);
-                shared.lock().network = network;
+                shared.poll_network(|| read_network(&mut wlan));
                 next_network = now + NETWORK_EVERY;
             }
-            ready.store(true, Ordering::Release);
             std::thread::sleep(TICK);
         }
         // COM objects and the WLAN handle are released before CoUninitialize.

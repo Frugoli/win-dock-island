@@ -50,6 +50,34 @@ pub struct StatusPopoverWifiNetwork {
     pub has_profile: bool,
 }
 
+/// What the Network popover says while it has no Wi-Fi network to list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StatusPopoverWifiNotice {
+    #[default]
+    Searching,
+    NoneFound,
+    LocationDenied,
+    RadioOff,
+    Unavailable,
+}
+
+impl StatusPopoverWifiNotice {
+    /// Text of the row, and the settings page that solves it (the row is then a button).
+    pub fn text_and_uri(self) -> (&'static str, Option<&'static str>) {
+        match self {
+            Self::Searching => ("Procurando redes Wi-Fi…", None),
+            Self::NoneFound => ("Nenhuma rede Wi-Fi encontrada", None),
+            Self::LocationDenied => {
+                ("Permita a localização para ver as redes…", Some("ms-settings:privacy-location"))
+            }
+            Self::RadioOff => ("Wi-Fi desligado. Ativar…", Some("ms-settings:network-wifi")),
+            Self::Unavailable => {
+                ("Não foi possível listar as redes…", Some("ms-settings:network-wifi"))
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusPopoverPowerPlan {
     pub id: String,
@@ -113,10 +141,14 @@ pub struct StatusPopoverModel {
     pub active_network_name: Option<String>,
     pub network_subtitle: String,
     pub wifi_networks: Vec<StatusPopoverWifiNetwork>,
+    /// Shown instead of the list while `wifi_networks` is empty.
+    pub wifi_notice: StatusPopoverWifiNotice,
     // Sound data
     pub volume_percent: Option<u8>,
     pub volume_muted: bool,
     pub audio_outputs: Vec<StatusPopoverAudioDevice>,
+    /// The output devices were not read yet (`audio_outputs` is empty meanwhile).
+    pub audio_outputs_loading: bool,
     // Battery data
     pub battery_percent: Option<u8>,
     pub battery_charging: bool,
@@ -602,7 +634,11 @@ impl<'a> DrawCtx<'a> {
             push_text(
                 self.sprites,
                 self.atlas,
-                "Nenhum dispositivo de saída",
+                if model.audio_outputs_loading {
+                    "Carregando…"
+                } else {
+                    "Nenhum dispositivo de saída"
+                },
                 rect.x + PAD + 4.0,
                 y + ROW_H * 0.5,
                 12.5,
@@ -845,10 +881,24 @@ impl<'a> DrawCtx<'a> {
             y = self.push_sep(rect, y);
             y = self.push_section(rect, y, "Redes disponíveis");
             if model.wifi_networks.is_empty() {
+                let (text, uri) = model.wifi_notice.text_and_uri();
+                if let Some(uri) = uri {
+                    let row = Rect::new(rect.x + 6.0, y, rect.width - 12.0, ROW_H);
+                    let action = StatusPopoverAction::OpenUri(uri.into());
+                    if self.is_hovered(&action) {
+                        self.sprites.push(solid(
+                            row,
+                            hover_fill(self.is_dark, self.alpha),
+                            7.0,
+                            self.white_uv,
+                        ));
+                    }
+                    self.buttons.push(StatusPopoverButton { rect: row, action });
+                }
                 push_text(
                     self.sprites,
                     self.atlas,
-                    "Procurando redes Wi-Fi…",
+                    text,
                     rect.x + PAD + 4.0,
                     y + ROW_H * 0.5,
                     12.0,
@@ -943,7 +993,10 @@ impl<'a> DrawCtx<'a> {
                             self.sub_col(),
                         );
                     }
-                    self.buttons.push(StatusPopoverButton { rect: row, action });
+                    // Connecting to the current network would only drop it: not a button.
+                    if !net.connected {
+                        self.buttons.push(StatusPopoverButton { rect: row, action });
+                    }
                     y += ROW_H;
                 }
             }
@@ -1535,6 +1588,7 @@ mod tests {
                     has_profile: false,
                 },
             ],
+            wifi_notice: StatusPopoverWifiNotice::Searching,
             volume_percent: Some(72),
             volume_muted: false,
             audio_outputs: vec![
@@ -1549,6 +1603,7 @@ mod tests {
                     is_default: false,
                 },
             ],
+            audio_outputs_loading: false,
             battery_percent: Some(84),
             battery_charging: false,
             battery_subtitle: "Na bateria · 3 h 15 min restantes".into(),
@@ -1577,6 +1632,51 @@ mod tests {
                     })
                     .collect(),
             }),
+        }
+    }
+
+    #[test]
+    fn empty_wifi_list_says_why_and_links_to_the_right_settings_page() {
+        use StatusPopoverWifiNotice::*;
+        let mut atlas = TextureAtlas::new(1024, 1024);
+        let palette = GlassPalette::resolve(VisualPreset::default(), true, 0.72);
+        let colors = menu_colors(true, &palette);
+        let white_uv = atlas.white_uv();
+        let mut texts = std::collections::HashSet::new();
+        for (notice, uri) in [
+            (Searching, None),
+            (NoneFound, None),
+            (LocationDenied, Some("ms-settings:privacy-location")),
+            (RadioOff, Some("ms-settings:network-wifi")),
+            (Unavailable, Some("ms-settings:network-wifi")),
+        ] {
+            let (text, link) = notice.text_and_uri();
+            assert!(texts.insert(text), "{notice:?} repeats another text");
+            assert_eq!(link, uri);
+            // Fits its row (drawn at 12 px) without being cut.
+            let width = atlas.measure_text(text, 12.0, TextWeight::Regular);
+            assert!(width <= 296.0 - PAD * 2.0, "{text}: {width}");
+
+            let mut model = sample_model(StatusPopoverKind::Network);
+            model.wifi_networks.clear();
+            model.wifi_notice = notice;
+            let layout = build_status_popover(
+                &mut Vec::new(),
+                &mut atlas,
+                1920.0,
+                1080.0,
+                &model,
+                &palette,
+                &colors,
+                true,
+                white_uv,
+            );
+            let footer = layout.buttons.len() - 2;
+            let row = layout.buttons[..footer].iter().find_map(|b| match &b.action {
+                StatusPopoverAction::OpenUri(uri) => Some(uri.as_str()),
+                _ => None,
+            });
+            assert_eq!(row, uri, "{notice:?}");
         }
     }
 
@@ -1633,6 +1733,11 @@ mod tests {
                         .buttons
                         .iter()
                         .any(|b| b.action == StatusPopoverAction::DisconnectWifi));
+                    // The current network is listed, but clicking it does nothing.
+                    assert!(!layout
+                        .buttons
+                        .iter()
+                        .any(|b| b.action == StatusPopoverAction::ConnectWifi("Casa_5G".into())));
                 }
                 StatusPopoverKind::Battery => {
                     assert!(layout

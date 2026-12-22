@@ -115,6 +115,26 @@ fn ensure_com_init() {
     }
 }
 
+/// Remembers the user's own work area, once per process, to put it back after the
+/// `SPI_SETWORKAREA` fallback. Must run before the native taskbar is switched to auto-hide:
+/// Explorer then gives its strip back and the original value is lost.
+pub(crate) fn capture_original_work_area() -> Option<RECT> {
+    if let Some(rect) = ORIGINAL_WORK_AREA.get() {
+        return Some(*rect);
+    }
+    let mut rect = RECT::default();
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some((&mut rect as *mut RECT).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .ok()?;
+    Some(*ORIGINAL_WORK_AREA.get_or_init(|| rect))
+}
+
 /// Immediately restores the native Windows 11 taskbar and work area.
 /// Safe to invoke from panic hooks, shutdown handlers, and `--restore-taskbar`.
 /// Guards against reentrancy and broadcasts `WM_SETTINGCHANGE` asynchronously so it
@@ -203,19 +223,7 @@ pub struct Win11Bridge {
 impl Win11Bridge {
     pub fn new() -> Self {
         ensure_com_init();
-        unsafe {
-            let mut rect = RECT::default();
-            if SystemParametersInfoW(
-                SPI_GETWORKAREA,
-                0,
-                Some((&mut rect as *mut RECT).cast()),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            )
-            .is_ok()
-            {
-                let _ = ORIGINAL_WORK_AREA.set(rect);
-            }
-        }
+        let _ = capture_original_work_area();
         Self {
             work_area_lock: Mutex::new(()),
             indicators: crate::indicators::IndicatorPoller::start(),
@@ -826,6 +834,17 @@ impl OsBridge for Win11Bridge {
         self.indicators.volume()
     }
 
+    fn status_indicators_ready(&self) -> bool {
+        self.indicators.is_ready()
+    }
+
+    fn prepare_service_thread(&self) {
+        // These threads block between commands and never pump messages: no STA.
+        unsafe {
+            let _ = CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+    }
+
     fn set_volume_percent(&self, percent: u8) -> OsResult<()> {
         let pct = percent.min(100);
         crate::status_actions::set_master_volume(pct)?;
@@ -850,11 +869,15 @@ impl OsBridge for Win11Bridge {
     }
 
     fn set_default_audio_output(&self, device_id: &str) -> OsResult<()> {
-        crate::status_actions::set_default_audio_output(device_id)
+        let result = crate::status_actions::set_default_audio_output(device_id);
+        // The new device has its own volume: the snapshot must not keep the old one's.
+        self.indicators.refresh_volume();
+        result
     }
 
     fn query_network_details(&self, trigger_scan: bool) -> NetworkDetails {
-        crate::status_actions::query_network_details(self.indicators.network(), trigger_scan)
+        let status = self.indicators.refresh_network();
+        crate::status_actions::query_network_details(status, trigger_scan)
     }
 
     fn connect_wifi(&self, ssid: &str) -> OsResult<()> {
@@ -1401,4 +1424,105 @@ unsafe fn hbitmap_to_rgba(hbmp: HBITMAP) -> Option<RgbaImage> {
         px.swap(0, 2);
     }
     RgbaImage::new(width, height, buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use windows::Win32::Media::Audio::{
+        eCommunications, eConsole, eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
+    };
+    use windows::Win32::System::Com::CLSCTX_ALL;
+
+    fn live_work_area() -> RECT {
+        let mut rect = RECT::default();
+        unsafe {
+            SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some((&mut rect as *mut RECT).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+        }
+        .unwrap();
+        rect
+    }
+
+    #[test]
+    fn original_work_area_is_captured_once_before_the_bridge_exists() {
+        // What `hide_native_taskbar` does first; the bridge created later must keep that value.
+        let captured = capture_original_work_area().expect("work area");
+        assert_eq!(captured, live_work_area());
+        let _bridge = Win11Bridge::new();
+        assert_eq!(ORIGINAL_WORK_AREA.get().copied(), Some(captured));
+        assert_eq!(capture_original_work_area(), Some(captured));
+    }
+
+    #[test]
+    fn taskbar_watch_can_be_installed_again_after_its_thread_failed() {
+        // Only watches: this process never hid the taskbar, so the hook ignores every event.
+        std::thread::spawn(|| {
+            appbar::install_taskbar_watch();
+            assert!(appbar::is_taskbar_watch_installed());
+            appbar::uninstall_taskbar_watch(); // the exit cleanup of the Dock thread
+        })
+        .join()
+        .unwrap();
+        assert!(!appbar::is_taskbar_watch_installed());
+        std::thread::spawn(|| {
+            appbar::install_taskbar_watch();
+            assert!(appbar::is_taskbar_watch_installed(), "second Dock start");
+            appbar::uninstall_taskbar_watch();
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn indicators_become_ready_with_real_values() {
+        let bridge = Win11Bridge::new();
+        let start = Instant::now();
+        while !bridge.status_indicators_ready() {
+            assert!(start.elapsed() < Duration::from_secs(20), "indicators never became ready");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        println!("indicators ready after {:?}", start.elapsed());
+        println!("{:?} {:?}", bridge.query_network_status(), bridge.query_volume_status());
+        // The fresh read and the poller agree on the kind of connection.
+        let details = bridge.query_network_details(false);
+        assert_eq!(details.status, bridge.query_network_status());
+        println!("wifi adapter: {} ({:?})", details.has_wifi_adapter, details.wifi_access);
+    }
+
+    #[test]
+    #[ignore = "selects the audio output that already is the default one"]
+    fn switching_the_audio_output_refreshes_the_volume_snapshot() {
+        ensure_com_init();
+        let default_ids = unsafe {
+            let devices: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+            [eConsole, eMultimedia, eCommunications].map(|role| {
+                let id = devices.GetDefaultAudioEndpoint(eRender, role).ok()?.GetId().ok()?;
+                let text = id.to_string().ok();
+                CoTaskMemFree(Some(id.0 as *const std::ffi::c_void));
+                text
+            })
+        };
+        let Some(id) = default_ids[0].clone() else {
+            println!("skipped: no audio output");
+            return;
+        };
+        if default_ids.iter().any(|other| other.as_ref() != Some(&id)) {
+            println!("skipped: the roles use different devices, selecting one would change them");
+            return;
+        }
+        let bridge = Win11Bridge::new();
+        let real = bridge.indicators.refresh_volume().expect("real volume");
+        let stale = VolumeStatus { percent: (real.percent + 37) % 100, muted: !real.muted };
+        bridge.indicators.set_volume_snapshot(stale);
+        assert_eq!(bridge.query_volume_status(), Some(stale));
+        bridge.set_default_audio_output(&id).unwrap();
+        assert_eq!(bridge.query_volume_status(), Some(real));
+    }
 }

@@ -1,8 +1,8 @@
-use crate::error::OsResult;
+use crate::error::{OsError, OsResult};
 use crate::types::{
     AudioOutputDevice, NetworkDetails, NetworkStatus, PowerDetails, PowerPlan, PowerStatus,
     RgbaImage, ScreenMetrics, StatusFlyout, StatusFlyoutAnchor, TrayIconInfo, VolumeStatus,
-    WifiNetwork, WindowsShortcut,
+    WifiListAccess, WifiNetwork, WindowsShortcut,
 };
 use dock_core::{
     JumpList, RecycleBinStatus, ShellCommand, StackEntry, StackSortBy, WindowCommand, WindowInfo,
@@ -82,6 +82,18 @@ pub trait OsBridge: Send + Sync {
     fn query_volume_status(&self) -> Option<VolumeStatus> {
         None
     }
+    /// Whether [`Self::query_network_status`] and [`Self::query_volume_status`] already answer
+    /// with real values (they are first read on a background thread after startup).
+    fn status_indicators_ready(&self) -> bool {
+        true
+    }
+
+    // The status popover services below talk to Core Audio, WLAN and the power service and may
+    // block for a while: the Dock only calls them on its `status_services` worker threads.
+
+    /// Called once on each worker thread before its first service call.
+    fn prepare_service_thread(&self) {}
+
     /// Sets master playback volume (`0..=100`) and unmutes when `percent > 0`.
     fn set_volume_percent(&self, _percent: u8) -> OsResult<()> {
         Ok(())
@@ -94,11 +106,13 @@ pub trait OsBridge: Send + Sync {
     fn list_audio_outputs(&self) -> Vec<AudioOutputDevice> {
         Vec::new()
     }
-    /// Switches the Windows default audio output device.
+    /// Switches the Windows default audio output device. Once it returns,
+    /// [`Self::query_volume_status`] answers for the new device.
     fn set_default_audio_output(&self, _device_id: &str) -> OsResult<()> {
         Ok(())
     }
     /// Detailed network state + visible Wi-Fi networks (optionally triggers a background scan).
+    /// Reads the current state and updates [`Self::query_network_status`] with it.
     fn query_network_details(&self, _trigger_scan: bool) -> NetworkDetails {
         NetworkDetails {
             status: self.query_network_status(),
@@ -441,12 +455,29 @@ pub struct MockOsState {
     pub autostart_enabled: bool,
     pub autostart_path: Option<String>,
     pub set_autostart_calls: usize,
+    /// The next `set_autostart` calls fail (Task Scheduler refused).
+    pub autostart_failures: usize,
     pub power: PowerStatus,
     pub network: NetworkStatus,
     pub volume: Option<VolumeStatus>,
+    /// `status_indicators_ready` answers `false` while set (cold boot).
+    pub indicators_pending: bool,
+    /// Volume of each output device id, applied when it becomes the default one.
+    pub device_volumes: std::collections::HashMap<String, VolumeStatus>,
+    pub set_volume_calls: Vec<u8>,
+    /// Every status popover service (and `set_autostart`) takes this long.
+    pub service_delay: std::time::Duration,
+    /// Threads those services were called on.
+    pub service_threads: Vec<std::thread::ThreadId>,
     pub audio_outputs: Vec<AudioOutputDevice>,
     pub wifi_networks: Vec<WifiNetwork>,
     pub has_wifi_adapter: bool,
+    pub wifi_access: WifiListAccess,
+    /// `trigger_scan` of every `query_network_details`.
+    pub network_queries: Vec<bool>,
+    /// `connect_wifi`/`disconnect_wifi` are accepted but only change the state once
+    /// `finish_wifi_change` runs, like the asynchronous WLAN service.
+    pub wifi_changes_pending: bool,
     pub active_network_name: Option<String>,
     pub power_plans: Vec<PowerPlan>,
     pub battery_remaining_secs: Option<u32>,
@@ -471,6 +502,24 @@ pub struct MockOsState {
     pub launched_commands: Vec<(String, String, bool)>,
     pub window_commands: Vec<(u64, WindowCommand)>,
     pub shell_commands: Vec<ShellCommand>,
+}
+
+impl MockOsState {
+    /// The connection to `ssid` (`None`: the disconnection) took effect.
+    pub fn finish_wifi_change(&mut self, ssid: Option<&str>) {
+        let mut signal_percent = 80;
+        for net in &mut self.wifi_networks {
+            net.connected = Some(net.ssid.as_str()) == ssid;
+            if net.connected {
+                signal_percent = net.signal_percent;
+            }
+        }
+        self.active_network_name = ssid.map(str::to_string);
+        self.network = match ssid {
+            Some(_) => NetworkStatus::Wifi { signal_percent },
+            None => NetworkStatus::Disconnected,
+        };
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -564,6 +613,19 @@ impl MockOsBridge {
                 ],
                 ..MockOsState::default()
             })),
+        }
+    }
+}
+
+impl MockOsBridge {
+    fn simulate_service(&self) {
+        let delay = {
+            let mut s = self.state.lock();
+            s.service_threads.push(std::thread::current().id());
+            s.service_delay
+        };
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
         }
     }
 }
@@ -695,8 +757,16 @@ impl OsBridge for MockOsBridge {
     }
 
     fn set_autostart(&self, enabled: bool, executable_path: &str) -> OsResult<()> {
+        self.simulate_service();
         let mut s = self.state.lock();
         s.set_autostart_calls += 1;
+        if s.autostart_failures > 0 {
+            s.autostart_failures -= 1;
+            return Err(OsError::Api {
+                context: "mock set_autostart",
+                message: "access denied".into(),
+            });
+        }
         s.autostart_enabled = enabled;
         s.autostart_path = if enabled {
             Some(executable_path.to_string())
@@ -736,8 +806,14 @@ impl OsBridge for MockOsBridge {
         self.state.lock().volume
     }
 
+    fn status_indicators_ready(&self) -> bool {
+        !self.state.lock().indicators_pending
+    }
+
     fn set_volume_percent(&self, percent: u8) -> OsResult<()> {
+        self.simulate_service();
         let mut s = self.state.lock();
+        s.set_volume_calls.push(percent);
         let pct = percent.min(100);
         s.volume = Some(VolumeStatus {
             percent: pct,
@@ -747,6 +823,7 @@ impl OsBridge for MockOsBridge {
     }
 
     fn set_volume_muted(&self, muted: bool) -> OsResult<()> {
+        self.simulate_service();
         let mut s = self.state.lock();
         let pct = s.volume.map(|v| v.percent).unwrap_or(50);
         s.volume = Some(VolumeStatus { percent: pct, muted });
@@ -754,54 +831,57 @@ impl OsBridge for MockOsBridge {
     }
 
     fn list_audio_outputs(&self) -> Vec<AudioOutputDevice> {
+        self.simulate_service();
         self.state.lock().audio_outputs.clone()
     }
 
     fn set_default_audio_output(&self, device_id: &str) -> OsResult<()> {
+        self.simulate_service();
         let mut s = self.state.lock();
         for d in &mut s.audio_outputs {
             d.is_default = d.id == device_id;
         }
+        if let Some(volume) = s.device_volumes.get(device_id).copied() {
+            s.volume = Some(volume);
+        }
         Ok(())
     }
 
-    fn query_network_details(&self, _trigger_scan: bool) -> NetworkDetails {
-        let s = self.state.lock();
+    fn query_network_details(&self, trigger_scan: bool) -> NetworkDetails {
+        self.simulate_service();
+        let mut s = self.state.lock();
+        s.network_queries.push(trigger_scan);
         NetworkDetails {
             status: s.network,
             active_name: s.active_network_name.clone(),
             has_wifi_adapter: s.has_wifi_adapter,
             wifi_networks: s.wifi_networks.clone(),
+            wifi_access: s.wifi_access,
         }
     }
 
     fn connect_wifi(&self, ssid: &str) -> OsResult<()> {
+        self.simulate_service();
         let mut s = self.state.lock();
         s.connected_wifi_ssids.push(ssid.to_string());
-        s.active_network_name = Some(ssid.to_string());
-        let mut sig = 80;
-        for net in &mut s.wifi_networks {
-            net.connected = net.ssid == ssid;
-            if net.connected {
-                sig = net.signal_percent;
-            }
+        if !s.wifi_changes_pending {
+            s.finish_wifi_change(Some(ssid));
         }
-        s.network = NetworkStatus::Wifi { signal_percent: sig };
         Ok(())
     }
 
     fn disconnect_wifi(&self) -> OsResult<()> {
+        self.simulate_service();
         let mut s = self.state.lock();
         s.wifi_disconnects += 1;
-        s.active_network_name = None;
-        for net in &mut s.wifi_networks {
-            net.connected = false;
+        if !s.wifi_changes_pending {
+            s.finish_wifi_change(None);
         }
-        s.network = NetworkStatus::Disconnected;
         Ok(())
     }
 
     fn query_power_details(&self) -> PowerDetails {
+        self.simulate_service();
         let s = self.state.lock();
         PowerDetails {
             status: s.power,
@@ -811,6 +891,7 @@ impl OsBridge for MockOsBridge {
     }
 
     fn set_power_plan(&self, plan_id: &str) -> OsResult<()> {
+        self.simulate_service();
         let mut s = self.state.lock();
         for p in &mut s.power_plans {
             p.active = p.id == plan_id;

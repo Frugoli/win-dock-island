@@ -24,6 +24,6 @@ pub use shaders::{GLASS_PILL_WGSL, SPRITE_WGSL};
 pub use status_popover::{
     StatusPopoverAction, StatusPopoverAudioDevice, StatusPopoverButton, StatusPopoverCalendar,
     StatusPopoverCalendarCell, StatusPopoverHit, StatusPopoverKind, StatusPopoverLayout,
-    StatusPopoverModel, StatusPopoverPowerPlan, StatusPopoverWifiNetwork,
+    StatusPopoverModel, StatusPopoverPowerPlan, StatusPopoverWifiNetwork, StatusPopoverWifiNotice,
 };
 pub use symbols::StatusSymbol;

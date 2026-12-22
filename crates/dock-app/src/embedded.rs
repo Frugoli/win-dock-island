@@ -146,6 +146,16 @@ fn run_dock(options: DockOptions) -> Result<(), String> {
     }
 }
 
+/// Removes the WinEvent hooks of the current thread. Windows drops them with the thread anyway,
+/// but the next Dock must know that they are gone to install its own.
+fn release_thread_hooks() {
+    #[cfg(windows)]
+    {
+        dock_win32::window_corners::uninstall_event_hook();
+        dock_win32::appbar::uninstall_taskbar_watch();
+    }
+}
+
 /// Starts the Dock thread. `on_exit` runs on that thread when the Dock ends by itself
 /// (not after [`DockHandle::stop`]).
 pub fn start(
@@ -166,8 +176,7 @@ pub fn start(
             signal_ready();
             // Whatever the ending (startup error, panic): no hook left behind on this thread, no
             // window left zoomed. Both are no-ops after a clean stop.
-            #[cfg(windows)]
-            dock_win32::window_corners::uninstall_event_hook();
+            release_thread_hooks();
             restore_window_corners();
             // Quick Settings and the tray open where Windows puts them again.
             dock_win32::release_status_flyouts();
@@ -349,6 +358,21 @@ mod tests {
         assert!(handle.stop(Duration::from_secs(10)));
         let _ = rx.try_recv();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dock_that_failed_to_start_leaves_no_taskbar_watch_behind() {
+        use dock_win32::appbar;
+        // (Only watches: this process never hid the taskbar, so every event is ignored.)
+        std::thread::spawn(|| {
+            appbar::install_taskbar_watch();
+            assert!(appbar::is_taskbar_watch_installed());
+            release_thread_hooks(); // what `start` does after an `Err` or a panic
+        })
+        .join()
+        .unwrap();
+        assert!(!appbar::is_taskbar_watch_installed());
     }
 
     #[test]

@@ -418,6 +418,8 @@ fn clear_saved_taskbar_state() {
 
 /// Switches the native taskbar to auto-hide (so it stops reserving space) and hides it.
 pub fn hide_native_taskbar() {
+    // First of all: auto-hide gives the taskbar's strip back to the work area.
+    let _ = crate::win11::capture_original_work_area();
     if let Some(current) = taskbar_state() {
         // A saved value means a previous run did not restore it (crash): keep the original.
         if saved_taskbar_state().is_none() {
@@ -509,6 +511,10 @@ pub fn install_taskbar_watch() {
     } else {
         TASKBAR_WATCH.store(hook.0 as isize, Ordering::SeqCst);
     }
+}
+
+pub fn is_taskbar_watch_installed() -> bool {
+    TASKBAR_WATCH.load(Ordering::SeqCst) != 0
 }
 
 pub fn uninstall_taskbar_watch() {

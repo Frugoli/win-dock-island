@@ -285,6 +285,9 @@ pub struct DockState {
     pub drag: Option<DragSession>,
     pub active_stack: Option<StackPopupState>,
     pub context_menu: Option<ContextMenuState>,
+    /// A status icon popover is open (it lives in `dock-app`). It may cover Dock icons, so they
+    /// neither react to the cursor nor open their window previews meanwhile.
+    pub status_popover_open: bool,
     pub poofs: Vec<PoofAnimation>,
     pub system_is_dark: bool,
     pub screen_width: f32,
@@ -314,6 +317,7 @@ impl DockState {
             drag: None,
             active_stack: None,
             context_menu: None,
+            status_popover_open: false,
             poofs: Vec::new(),
             system_is_dark: true,
             screen_width,
@@ -1036,10 +1040,11 @@ impl DockState {
             .cursor_pos
             .map(|(cx, cy)| preliminary_layout.hit_test(cx, cy));
         self.hovered_index = match hit {
-            Some(crate::layout::HitTarget::Item(idx)) => Some(idx),
+            Some(crate::layout::HitTarget::Item(idx)) if !self.status_popover_open => Some(idx),
             _ => None,
         };
         if !self.config.show_window_previews
+            || self.status_popover_open
             || self.context_menu.is_some()
             || self.active_stack.is_some()
             || self.drag.is_some()
@@ -1124,7 +1129,7 @@ impl DockState {
         );
 
         // macOS keeps the Dock magnification frozen while one of its menus is open.
-        let freeze_magnification = self.context_menu.is_some();
+        let freeze_magnification = self.context_menu.is_some() || self.status_popover_open;
         for (item, target_scale) in self.items.iter_mut().zip(target_scales) {
             if !freeze_magnification {
                 item.scale_spring.set_target(target_scale);
@@ -1602,6 +1607,42 @@ mod tests {
         state.cursor_pos = Some((note_rect.center_x(), note_rect.center_y()));
         state.tick(0.016);
         assert_eq!(state.preview_item_id.as_deref(), Some("notepad"));
+    }
+
+    #[test]
+    fn open_status_popover_blocks_hover_previews_and_magnification() {
+        let mut state = DockState::new(DockConfig::default(), 1920.0, 1080.0);
+        state.sync_windows(&[sample_window(1, "MSEdge", r"C:\msedge.exe", "GitHub")]);
+        let idx = state.items.iter().position(|i| i.id == "edge").unwrap();
+        let rect = state.compute_layout().items[idx].icon_rect;
+        let over_edge = Some((rect.center_x(), rect.center_y()));
+
+        // A preview that is already open closes with the popover...
+        state.cursor_pos = over_edge;
+        state.tick(0.016);
+        assert_eq!(state.preview_item_id.as_deref(), Some("edge"));
+        let mut opened = state.clone();
+        opened.status_popover_open = true;
+        opened.tick(0.016);
+        assert_eq!(opened.preview_item_id, None, "closed at once, without the hover grace time");
+        state.cursor_pos = None;
+        for _ in 0..120 {
+            state.tick(1.0 / 60.0);
+        }
+        state.status_popover_open = true;
+        // ...and hovering the icon under the popover does nothing.
+        state.cursor_pos = over_edge;
+        for _ in 0..60 {
+            state.tick(1.0 / 60.0);
+        }
+        assert_eq!((state.hovered_index, state.preview_item_id.clone()), (None, None));
+        assert_eq!(state.compute_layout().items[idx].icon_rect, rect, "not magnified");
+
+        // Back to normal once it closes.
+        state.status_popover_open = false;
+        state.tick(0.016);
+        assert_eq!(state.hovered_index, Some(idx));
+        assert_eq!(state.preview_item_id.as_deref(), Some("edge"));
     }
 
     #[test]

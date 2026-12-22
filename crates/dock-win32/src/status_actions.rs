@@ -7,7 +7,7 @@
 use crate::error::{OsError, OsResult};
 use crate::types::{
     AudioOutputDevice, NetworkDetails, NetworkStatus, PowerDetails, PowerPlan, PowerStatus,
-    WifiNetwork,
+    WifiListAccess, WifiNetwork,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -345,6 +345,7 @@ pub fn query_network_details(status: NetworkStatus, trigger_scan: bool) -> Netwo
         active_name: primary_adapter_name(),
         has_wifi_adapter: false,
         wifi_networks: Vec::new(),
+        wifi_access: WifiListAccess::Available,
     };
     let Some(wlan) = WlanGuard::open() else {
         return details;
@@ -358,6 +359,8 @@ pub fn query_network_details(status: NetworkStatus, trigger_scan: bool) -> Netwo
         details.has_wifi_adapter = count > 0;
         let first = std::ptr::addr_of!((*list).InterfaceInfo) as *const WLAN_INTERFACE_INFO;
         let mut by_ssid: HashMap<String, WifiNetwork> = HashMap::new();
+        // With several adapters, one that can list networks is enough.
+        let mut listed = false;
 
         for i in 0..count {
             let info = &*first.add(i);
@@ -393,9 +396,14 @@ pub fn query_network_details(status: NetworkStatus, trigger_scan: bool) -> Netwo
                 }
             }
             let mut avail: *mut WLAN_AVAILABLE_NETWORK_LIST = std::ptr::null_mut();
-            if WlanGetAvailableNetworkList(wlan.0, &guid, 0, None, &mut avail) == 0
-                && !avail.is_null()
-            {
+            let rc = WlanGetAvailableNetworkList(wlan.0, &guid, 0, None, &mut avail);
+            if rc != 0 && !listed {
+                tracing::debug!("WlanGetAvailableNetworkList failed: {rc:#x}");
+                details.wifi_access = WifiListAccess::from_wlan_code(rc);
+            }
+            if rc == 0 && !avail.is_null() {
+                listed = true;
+                details.wifi_access = WifiListAccess::Available;
                 let net_count = (*avail).dwNumberOfItems as usize;
                 let net_first =
                     std::ptr::addr_of!((*avail).Network) as *const WLAN_AVAILABLE_NETWORK;
@@ -460,6 +468,7 @@ pub fn connect_wifi_saved(ssid: &str) -> OsResult<bool> {
         let count = (*list).dwNumberOfItems as usize;
         let first = std::ptr::addr_of!((*list).InterfaceInfo) as *const WLAN_INTERFACE_INFO;
         let mut target: Option<(GUID, String)> = None;
+        let mut already_connected = false;
 
         for i in 0..count {
             let info = &*first.add(i);
@@ -475,6 +484,11 @@ pub fn connect_wifi_saved(ssid: &str) -> OsResult<bool> {
                     let net_ssid =
                         ssid_to_string(net.dot11Ssid.uSSIDLength, &net.dot11Ssid.ucSSID);
                     let has_profile = (net.dwFlags & WLAN_AVAILABLE_NETWORK_HAS_PROFILE) != 0;
+                    if net_ssid == ssid && (net.dwFlags & WLAN_AVAILABLE_NETWORK_CONNECTED) != 0 {
+                        // Connecting again would drop the current connection first.
+                        already_connected = true;
+                        break;
+                    }
                     if net_ssid == ssid && has_profile {
                         let end = net
                             .strProfileName
@@ -490,12 +504,15 @@ pub fn connect_wifi_saved(ssid: &str) -> OsResult<bool> {
                 }
                 WlanFreeMemory(avail as *const c_void);
             }
-            if target.is_some() {
+            if target.is_some() || already_connected {
                 break;
             }
         }
         WlanFreeMemory(list as *const c_void);
 
+        if already_connected {
+            return Ok(true);
+        }
         let Some((guid, profile)) = target else {
             return Ok(false);
         };
