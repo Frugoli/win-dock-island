@@ -203,12 +203,20 @@ fn tray_overflow_target(
     Some((target_left - inset, target_top - inset))
 }
 
+/// A window this close to where it was asked to go was clamped by the OS (physical px);
+/// farther away, the shell put it back and the move is tried again.
+const CLAMP_TOLERANCE_PX: i32 = 16;
+/// Pause before repeating a move the shell undid before it could be read back.
+const REJECTED_RETRY: Duration = Duration::from_millis(30);
+
 /// Guards synchronous `SetWindowPos` against ping-ponging when the OS clamps a requested target
 /// by a few pixels, while still snapping back immediately if the shell moves the window away.
 #[derive(Debug, Default, Clone, Copy)]
 struct MoveGuard {
     /// `(requested, actual_after_move)` if the OS clamped the last move to a nearby coordinate.
     clamped: Option<((i32, i32), (i32, i32))>,
+    /// `(requested, actual, when)` if the window was nowhere near the target after the move.
+    rejected: Option<((i32, i32), (i32, i32), Instant)>,
     burst_start: Option<Instant>,
     burst_count: u8,
 }
@@ -216,16 +224,24 @@ struct MoveGuard {
 impl MoveGuard {
     fn reset(&mut self) {
         self.clamped = None;
+        self.rejected = None;
     }
 
     fn should_move(&mut self, current: (i32, i32), requested: (i32, i32), now: Instant) -> bool {
         if current == requested {
-            self.clamped = None;
+            self.reset();
             return false;
         }
         if let Some((prev_req, actual)) = self.clamped
             && prev_req == requested
             && current == actual
+        {
+            return false;
+        }
+        if let Some((prev_req, actual, at)) = self.rejected
+            && prev_req == requested
+            && current == actual
+            && now.saturating_duration_since(at) < REJECTED_RETRY
         {
             return false;
         }
@@ -244,12 +260,69 @@ impl MoveGuard {
         true
     }
 
-    fn record_outcome(&mut self, requested: (i32, i32), actual: (i32, i32)) {
+    fn record_outcome(&mut self, requested: (i32, i32), actual: (i32, i32), now: Instant) {
+        self.reset();
         if actual == requested {
-            self.clamped = None;
-        } else {
-            self.clamped = Some((requested, actual));
+            return;
         }
+        let near = (actual.0 - requested.0).abs() <= CLAMP_TOLERANCE_PX
+            && (actual.1 - requested.1).abs() <= CLAMP_TOLERANCE_PX;
+        if near {
+            self.clamped = Some((requested, actual));
+        } else {
+            self.rejected = Some((requested, actual, now));
+        }
+    }
+}
+
+/// UI Automation may not see the Quick Settings panel right away: searches allowed in a row
+/// without finding any part of it.
+const MAX_PART_MISSES: u32 = 60;
+/// Re-checks for a media card appearing next to an already known panel.
+const MAX_PART_REFRESHES: u32 = 60;
+/// Cadence of those re-checks.
+const PART_REFRESH_INTERVAL: Duration = Duration::from_millis(300);
+
+/// When to search the Quick Settings window for its parts (panel and media card). Finding the
+/// panel and looking for a media card have separate budgets: usually there is no media card, and
+/// that search must not use up the one that finds a replaced panel again.
+#[derive(Debug, Default, Clone, Copy)]
+struct PartSearch {
+    misses: u32,
+    refreshes: u32,
+    last: Option<Instant>,
+}
+
+impl PartSearch {
+    /// Whether to search now, with `known` of the `wanted` parts already found.
+    fn should_search(&mut self, known: usize, wanted: usize, now: Instant) -> bool {
+        let search = if known == 0 {
+            self.misses < MAX_PART_MISSES
+        } else {
+            known < wanted
+                && self.refreshes < MAX_PART_REFRESHES
+                && self
+                    .last
+                    .is_none_or(|prev| now.saturating_duration_since(prev) >= PART_REFRESH_INTERVAL)
+        };
+        if search {
+            self.last = Some(now);
+            if known == 0 {
+                self.misses += 1;
+            } else {
+                self.refreshes += 1;
+            }
+        }
+        search
+    }
+
+    fn found(&mut self) {
+        self.misses = 0;
+    }
+
+    /// The known parts are gone (Quick Settings switched pages): start over.
+    fn parts_lost(&mut self) {
+        *self = Self::default();
     }
 }
 
@@ -260,7 +333,8 @@ pub use win::{open, set_anchor};
 mod win {
     use super::{
         quick_settings_kind, quick_settings_target, surface_of, tray_overflow_target,
-        validate_quick_settings_panel, MoveGuard, QuickSettingsKind, QuickSettingsOffsets, Surface,
+        validate_quick_settings_panel, MoveGuard, PartSearch, QuickSettingsKind,
+        QuickSettingsOffsets, Surface,
     };
     use crate::types::{StatusFlyout, StatusFlyoutAnchor};
     use crate::window_corners::PxRect;
@@ -321,8 +395,6 @@ mod win {
     const UIA_STEADY_INTERVAL: Duration = Duration::from_millis(40);
     /// Window during which UIA measurements update the cached initial offset for this page kind.
     const OFFSET_CACHE_WINDOW: Duration = Duration::from_millis(600);
-    /// Re-check for a newly appearing `MediaTransportControls` card at this cadence.
-    const PART_REFRESH_INTERVAL: Duration = Duration::from_millis(300);
     /// How long to keep the `LOCATIONCHANGE` hook active while waiting for a clicked flyout to appear.
     const OPENING_WAIT: Duration = Duration::from_millis(1_500);
     /// Grace window for a flyout tracked on CREATE/LOCATIONCHANGE before it is uncloaked/shown.
@@ -334,8 +406,6 @@ mod win {
     const DISMISS_GRACE: Duration = Duration::from_millis(350);
     /// How long Win+B may take to focus the hidden taskbar's "^".
     const TRAY_FOCUS_WAIT: Duration = Duration::from_millis(500);
-    /// UI Automation may not see the Quick Settings panel right away.
-    const PART_LOOKUPS: u32 = 60;
 
     enum Command {
         Anchor(Option<StatusFlyoutAnchor>),
@@ -497,9 +567,8 @@ mod win {
         seen_uncloaked: bool,
         /// Quick Settings panel parts (UI Automation), once found.
         parts: Vec<IUIAutomationElement>,
-        lookups: u32,
+        part_search: PartSearch,
         last_uia_check: Option<Instant>,
-        last_part_refresh: Option<Instant>,
         /// Cached offset for this open session (from UIA once measured, else initial guess).
         active_offset: Option<(i32, i32)>,
         move_guard: MoveGuard,
@@ -804,9 +873,8 @@ mod win {
                 created_at: Instant::now(),
                 seen_uncloaked: uncloaked,
                 parts: Vec::new(),
-                lookups: 0,
+                part_search: PartSearch::default(),
                 last_uia_check: None,
-                last_part_refresh: None,
                 active_offset: None,
                 move_guard: MoveGuard::default(),
             });
@@ -1188,22 +1256,16 @@ mod win {
             scale: f32,
             now: Instant,
         ) -> Option<PxRect> {
-            let need_lookup = t.parts.is_empty()
-                || (t.parts.len() < QUICK_SETTINGS_PARTS.len()
-                    && t.last_part_refresh.is_none_or(|prev| {
-                        now.saturating_duration_since(prev) >= PART_REFRESH_INTERVAL
-                    }));
-            if need_lookup && t.lookups < PART_LOOKUPS {
-                t.lookups += 1;
-                t.last_part_refresh = Some(now);
-                if let Some(uia) = self.uia() {
-                    let found = match self.qs_condition.as_ref() {
-                        Some(cond) => find_parts_fast(&uia, cond, HWND(t.hwnd as *mut _)),
-                        None => find_parts_walk(&uia, HWND(t.hwnd as *mut _), &QUICK_SETTINGS_PARTS),
-                    };
-                    if !found.is_empty() {
-                        t.parts = found;
-                    }
+            if t.part_search.should_search(t.parts.len(), QUICK_SETTINGS_PARTS.len(), now)
+                && let Some(uia) = self.uia()
+            {
+                let found = match self.qs_condition.as_ref() {
+                    Some(cond) => find_parts_fast(&uia, cond, HWND(t.hwnd as *mut _)),
+                    None => find_parts_walk(&uia, HWND(t.hwnd as *mut _), &QUICK_SETTINGS_PARTS),
+                };
+                if !found.is_empty() {
+                    t.parts = found;
+                    t.part_search.found();
                 }
             }
             let mut panel: Option<PxRect> = None;
@@ -1228,6 +1290,7 @@ mod win {
             }
             if stale {
                 t.parts.clear(); // looked up again on the next tick
+                t.part_search.parts_lost();
             }
             panel.filter(|&p| validate_quick_settings_panel(window, p, scale))
         }
@@ -1246,7 +1309,7 @@ mod win {
         if move_window(hwnd, requested.0, requested.1)
             && let Some(after) = window_rect(hwnd)
         {
-            guard.record_outcome(requested, (after.left, after.top));
+            guard.record_outcome(requested, (after.left, after.top), now);
         }
     }
 
@@ -1561,14 +1624,14 @@ mod tests {
         // First move from bottom (0, 0) to top (4, -595) is allowed.
         assert!(guard.should_move((0, 0), (4, -595), t0));
         // Suppose OS clamped x=4 to x=0.
-        guard.record_outcome((4, -595), (0, -595));
+        guard.record_outcome((4, -595), (0, -595), t0);
 
         // Staying at the clamped position must NOT re-trigger SetWindowPos.
         assert!(!guard.should_move((0, -595), (4, -595), t0));
         // Resetting the guard (e.g. anchor moved) allows re-attempting.
         guard.reset();
         assert!(guard.should_move((0, -595), (4, -595), t0));
-        guard.record_outcome((4, -595), (0, -595));
+        guard.record_outcome((4, -595), (0, -595), t0);
 
         // If ShellHost snaps the window back to the bottom (0, 0), snap back immediately!
         assert!(guard.should_move((0, 0), (4, -595), t0));
@@ -1580,5 +1643,52 @@ mod tests {
         assert!(!guard.should_move((0, 0), (4, -595), t0));
         // Allowed again once the burst window passes.
         assert!(guard.should_move((0, 0), (4, -595), t0 + MOVE_BURST_WINDOW));
+    }
+
+    #[test]
+    fn move_undone_by_the_shell_is_retried_until_the_flyout_is_at_the_top() {
+        let mut guard = MoveGuard::default();
+        let (bottom, top) = ((1740, 900), (1620, 49));
+        let mut now = Instant::now();
+        // Explorer resets the window to the bottom before every read back for ~200 ms.
+        let mut moves = 0;
+        for _tick in 0..20 {
+            if guard.should_move(bottom, top, now) {
+                moves += 1;
+                guard.record_outcome(top, bottom, now);
+            }
+            now += Duration::from_millis(10);
+        }
+        assert!((5..=8).contains(&moves), "retried, but not on every tick: {moves}");
+        // Explorer stops: the next retry sticks and nothing moves anymore.
+        now += REJECTED_RETRY;
+        assert!(guard.should_move(bottom, top, now));
+        guard.record_outcome(top, top, now);
+        assert!(!guard.should_move(top, top, now));
+        // A reset by the shell afterwards is undone at once.
+        assert!(guard.should_move(bottom, top, now));
+    }
+
+    #[test]
+    fn part_search_survives_a_long_open_panel_without_media() {
+        let mut search = PartSearch::default();
+        let mut now = Instant::now();
+        assert!(search.should_search(0, 2, now));
+        search.found();
+        // Open for 30 s with no media playing: one part known, re-checked every 300 ms at most.
+        let mut searches = 0;
+        for _ in 0..750 {
+            now += Duration::from_millis(40);
+            searches += search.should_search(1, 2, now) as u32;
+        }
+        assert_eq!(searches, MAX_PART_REFRESHES);
+        // A subpage replaces the panel: it is looked for (and found) again.
+        search.parts_lost();
+        assert!(search.should_search(0, 2, now));
+        // Never found: the search gives up instead of running forever.
+        let tries = (0..500).filter(|_| search.should_search(0, 2, now)).count() as u32;
+        assert_eq!(tries + 1, MAX_PART_MISSES);
+        // Both parts known: nothing to look for.
+        assert!(!PartSearch::default().should_search(2, 2, now));
     }
 }

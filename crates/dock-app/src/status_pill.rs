@@ -1,15 +1,18 @@
+use crate::status_services::{Lane, ServiceCommand, ServiceUpdate, StatusServices, WakeFn};
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, NaiveDate};
 use dock_core::Rect;
 use dock_render::{
     BatteryIndicator, StatusBarContent, StatusBarScene, StatusItemKind, StatusPopoverAction,
     StatusPopoverAudioDevice, StatusPopoverCalendar, StatusPopoverCalendarCell, StatusPopoverHit,
     StatusPopoverKind, StatusPopoverLayout, StatusPopoverModel, StatusPopoverPowerPlan,
-    StatusPopoverWifiNetwork, StatusSymbol, TextureAtlas,
+    StatusPopoverWifiNetwork, StatusPopoverWifiNotice, StatusSymbol, TextureAtlas,
 };
 use dock_win32::{
     AudioOutputDevice, NetworkDetails, NetworkStatus, OsBridge, PowerDetails, PowerStatus,
-    StatusFlyout, StatusFlyoutAnchor, VolumeStatus,
+    StatusFlyout, StatusFlyoutAnchor, VolumeStatus, WifiListAccess,
 };
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const WEEKDAYS_PT: [&str; 7] = ["Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"];
 const WEEKDAYS_FULL_PT: [&str; 7] = [
@@ -40,6 +43,8 @@ const MONTHS_FULL_PT: [&str; 12] = [
 ];
 
 const POPOVER_OPEN_SPEED: f32 = 8.5;
+/// How often an open popover follows volume and network changes made elsewhere.
+const LIVE_REFRESH_EVERY: Duration = Duration::from_millis(500);
 
 /// Side effect requested by a status popover action that must be handled by `DockController`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,23 +61,45 @@ struct ActivePopover {
     appear: f32,
     hovered: Option<StatusPopoverAction>,
     dragging_volume: bool,
+    /// Last value sent by the current slider press (`None`: nothing sent yet).
+    sent_volume: Option<u8>,
     calendar_year: i32,
     calendar_month: u32,
-    /// Counts down after opening Network so results of the async `WlanScan` are picked up.
-    wifi_rescan_timer: Option<f32>,
+    /// When to pick up the results of an async `WlanScan`, connection or disconnection.
+    network_requery_at: Option<Instant>,
+    next_live_refresh: Instant,
+}
+
+impl ActivePopover {
+    fn shows_network(&self) -> bool {
+        matches!(self.kind, StatusPopoverKind::Network | StatusPopoverKind::ControlCenter)
+    }
+
+    fn is_live(&self) -> bool {
+        self.shows_network() || self.kind == StatusPopoverKind::Sound
+    }
 }
 
 /// Controls the top-right status icons (Tray, Network, Volume, Battery, Control Center, Clock)
-/// and their native macOS-style popovers backed by real Windows 11 APIs.
-#[derive(Debug, Clone, Default)]
+/// and their native macOS-style popovers backed by real Windows 11 APIs. Everything that may
+/// block goes through [`StatusServices`]; its results are applied by [`Self::tick`].
+#[derive(Default)]
 pub struct StatusBarController {
     pub power: PowerStatus,
     pub network: NetworkStatus,
     pub volume: Option<VolumeStatus>,
-    audio_outputs: Vec<AudioOutputDevice>,
+    /// `network` and `volume` hold real values (not yet in the first moments after a boot).
+    pub indicators_ready: bool,
+    services: StatusServices,
+    /// `None` until they were listed once.
+    audio_outputs: Option<Vec<AudioOutputDevice>>,
     network_details: NetworkDetails,
     power_details: PowerDetails,
     popover: Option<ActivePopover>,
+    /// An audio command finished: read the volume again once the audio lane is idle.
+    volume_outdated: bool,
+    /// A service result changed something since the last tick.
+    changed: bool,
 }
 
 impl StatusBarController {
@@ -83,10 +110,72 @@ impl StatusBarController {
     /// Cheap: the Windows bridge answers network/volume from a background snapshot.
     pub fn refresh_os(&mut self, os: &dyn OsBridge) {
         self.power = os.query_power_status();
-        self.network = os.query_network_status();
-        if !self.is_dragging_volume() {
-            self.volume = os.query_volume_status();
+        self.indicators_ready = os.status_indicators_ready();
+        let network = os.query_network_status();
+        if network != self.network {
+            self.network = network;
+            // The open popover also shows the name and the list, which are now outdated.
+            if self.popover.as_ref().is_some_and(|p| p.shows_network()) {
+                self.request(ServiceCommand::QueryNetwork { scan: false }, os);
+            }
         }
+        self.refresh_volume(os);
+    }
+
+    fn refresh_volume(&mut self, os: &dyn OsBridge) {
+        // Until the last command is done, what the user chose is newer than what Windows says.
+        if !self.is_dragging_volume() && !self.services.is_busy(Lane::Audio) {
+            self.volume = os.query_volume_status();
+            self.volume_outdated = false;
+        }
+    }
+
+    /// Runs the blocking OS calls on worker threads from now on. `wake` is called from them
+    /// when [`Self::tick`] has something to apply.
+    pub fn start_services(&mut self, os: Arc<dyn OsBridge>, wake: WakeFn) {
+        self.services.start(os, wake);
+    }
+
+    fn request(&mut self, command: ServiceCommand, os: &dyn OsBridge) {
+        self.services.submit(command, os);
+        self.apply_service_updates(Instant::now(), os);
+    }
+
+    fn apply_service_updates(&mut self, now: Instant, os: &dyn OsBridge) {
+        for update in self.services.take_updates() {
+            self.changed = true;
+            match update {
+                ServiceUpdate::Volume => self.volume_outdated = true,
+                ServiceUpdate::AudioOutputs(outputs) => {
+                    self.audio_outputs = Some(outputs);
+                    self.volume_outdated = true;
+                }
+                ServiceUpdate::Network { details, follow_up } => {
+                    if let Some(delay) = follow_up
+                        && details.has_wifi_adapter
+                        && let Some(pop) = self.popover.as_mut().filter(|p| p.shows_network())
+                    {
+                        pop.network_requery_at = Some(now + delay);
+                    }
+                    self.network = details.status;
+                    self.network_details = details;
+                }
+                ServiceUpdate::Power(details) => self.power_details = details,
+                ServiceUpdate::Autostart { .. } => {}
+            }
+        }
+        if self.volume_outdated {
+            let before = self.volume;
+            self.refresh_volume(os);
+            self.changed |= before != self.volume;
+        }
+    }
+
+    /// [`Self::tick`] has something to do even while nothing is animating.
+    pub fn has_pending_work(&self) -> bool {
+        self.services.has_updates()
+            || self.volume_outdated
+            || self.popover.as_ref().is_some_and(|p| p.is_live())
     }
 
     pub fn is_popover_open(&self) -> bool {
@@ -111,9 +200,15 @@ impl StatusBarController {
         }
     }
 
-    /// Advances popover appear animation and any pending Wi-Fi scan refresh.
-    /// Returns `true` while animating.
-    pub fn tick(&mut self, dt: f32, os: &dyn OsBridge) -> bool {
+    /// Applies the results of the services, advances the popover appear animation and keeps its
+    /// data current. Returns `true` while animating or when something changed (redraw).
+    pub fn tick(&mut self, dt: f32, now: Instant, os: &dyn OsBridge) -> bool {
+        self.apply_service_updates(now, os);
+        let animating = self.tick_popover(dt, now, os);
+        std::mem::take(&mut self.changed) || animating
+    }
+
+    fn tick_popover(&mut self, dt: f32, now: Instant, os: &dyn OsBridge) -> bool {
         let Some(pop) = self.popover.as_mut() else {
             return false;
         };
@@ -122,17 +217,21 @@ impl StatusBarController {
             pop.appear = (pop.appear + dt.max(0.0) * POPOVER_OPEN_SPEED).min(1.0);
             animating = true;
         }
-        let mut should_refresh_wifi = false;
-        if let Some(rem) = pop.wifi_rescan_timer.as_mut() {
-            *rem -= dt.max(0.0);
-            if *rem <= 0.0 {
-                pop.wifi_rescan_timer = None;
-                should_refresh_wifi = true;
-            }
+        let requery = pop.network_requery_at.is_some_and(|at| now >= at);
+        if requery {
+            pop.network_requery_at = None;
         }
-        if should_refresh_wifi {
-            self.network = os.query_network_status();
-            self.network_details = os.query_network_details(false);
+        let refresh = pop.is_live() && now >= pop.next_live_refresh;
+        if refresh {
+            pop.next_live_refresh = now + LIVE_REFRESH_EVERY;
+        }
+        if requery {
+            self.request(ServiceCommand::QueryNetwork { scan: false }, os);
+        }
+        if refresh {
+            let before = (self.power, self.network, self.volume);
+            self.refresh_os(os);
+            self.changed |= before != (self.power, self.network, self.volume);
         }
         animating
     }
@@ -179,7 +278,8 @@ impl StatusBarController {
 
     pub fn content(&self, now: DateTime<Local>, clock_24h: bool) -> StatusBarContent {
         StatusBarContent {
-            network: Some(Self::network_symbol(self.network)),
+            // "No network" would be a guess before the first reading.
+            network: self.indicators_ready.then(|| Self::network_symbol(self.network)),
             volume: self.volume.map(Self::volume_symbol),
             battery: Self::battery_indicator(self.power),
             clock_text: Self::format_clock(now, clock_24h),
@@ -269,17 +369,20 @@ impl StatusBarController {
                     has_profile: n.has_profile,
                 })
                 .collect(),
+            wifi_notice: self.wifi_notice(pop),
             volume_percent: self.volume.map(|v| v.percent),
             volume_muted: self.volume.is_some_and(|v| v.muted),
             audio_outputs: self
                 .audio_outputs
                 .iter()
+                .flatten()
                 .map(|d| StatusPopoverAudioDevice {
                     id: d.id.clone(),
                     name: d.name.clone(),
                     is_default: d.is_default,
                 })
                 .collect(),
+            audio_outputs_loading: self.audio_outputs.is_none(),
             battery_percent: self.power.percent,
             battery_charging: self.power.charging,
             battery_subtitle,
@@ -295,6 +398,20 @@ impl StatusBarController {
                 .collect(),
             calendar,
         })
+    }
+
+    fn wifi_notice(&self, pop: &ActivePopover) -> StatusPopoverWifiNotice {
+        match self.network_details.wifi_access {
+            WifiListAccess::LocationDenied => StatusPopoverWifiNotice::LocationDenied,
+            WifiListAccess::RadioOff => StatusPopoverWifiNotice::RadioOff,
+            WifiListAccess::Unavailable => StatusPopoverWifiNotice::Unavailable,
+            WifiListAccess::Available
+                if pop.network_requery_at.is_some() || self.services.is_busy(Lane::Network) =>
+            {
+                StatusPopoverWifiNotice::Searching
+            }
+            WifiListAccess::Available => StatusPopoverWifiNotice::NoneFound,
+        }
     }
 
     /// Which native popover a top-bar icon opens (`None` for TrayOverflow, which uses Explorer).
@@ -325,70 +442,66 @@ impl StatusBarController {
         })
     }
 
-    /// Handles a left click on the top-right status icons. Returns `true` if an icon consumed it.
+    /// Handles a left click on the top-right status icons. Returns `None` if no icon was hit.
     pub fn handle_click(
         &mut self,
         scene: &StatusBarScene,
         px: f32,
         py: f32,
         os: &dyn OsBridge,
-    ) -> bool {
-        let Some(kind) = scene.hit_test(px, py) else {
-            return false;
-        };
+    ) -> Option<StatusPopoverEffect> {
+        let kind = scene.hit_test(px, py)?;
         let Some(popover_kind) = Self::popover_for(kind) else {
             // TrayOverflow ("^"): third-party hidden icons live in Explorer's tray flyout.
             self.popover = None;
-            if let Err(err) = os.open_status_flyout(StatusFlyout::TrayOverflow) {
-                tracing::warn!("could not open the tray overflow flyout: {err}");
-            }
-            return true;
+            return Some(match os.open_status_flyout(StatusFlyout::TrayOverflow) {
+                Ok(_) => StatusPopoverEffect::FocusMoved,
+                Err(err) => {
+                    tracing::warn!("could not open the tray overflow flyout: {err}");
+                    StatusPopoverEffect::None
+                }
+            });
         };
 
         if self.popover.as_ref().is_some_and(|p| p.kind == popover_kind) {
             self.popover = None;
-            return true;
+            return Some(StatusPopoverEffect::None);
         }
         let anchor_rect = scene
             .item(kind)
             .map(|i| i.rect)
             .unwrap_or_else(|| Rect::new(px, py, 0.0, 0.0));
         self.open_popover(popover_kind, anchor_rect, os);
-        true
+        Some(StatusPopoverEffect::None)
     }
 
     fn open_popover(&mut self, kind: StatusPopoverKind, anchor_rect: Rect, os: &dyn OsBridge) {
         self.refresh_os(os);
         let now = Local::now();
-        let wifi_rescan_timer = match kind {
-            StatusPopoverKind::Sound => {
-                self.audio_outputs = os.list_audio_outputs();
-                None
-            }
-            StatusPopoverKind::Network => {
-                self.network_details = os.query_network_details(true);
-                self.network_details.has_wifi_adapter.then_some(2.2)
-            }
-            StatusPopoverKind::Battery => {
-                self.power_details = os.query_power_details();
-                None
-            }
-            StatusPopoverKind::ControlCenter => {
-                self.network_details = os.query_network_details(false);
-                None
-            }
-            StatusPopoverKind::Calendar => None,
-        };
         self.popover = Some(ActivePopover {
             kind,
             anchor_rect,
             appear: 0.0,
             hovered: None,
             dragging_volume: false,
+            sent_volume: None,
             calendar_year: now.year(),
             calendar_month: now.month(),
-            wifi_rescan_timer,
+            network_requery_at: None,
+            next_live_refresh: Instant::now() + LIVE_REFRESH_EVERY,
         });
+        // The popover shows right away with what is already known; the rest follows.
+        match kind {
+            StatusPopoverKind::Sound => self.request(ServiceCommand::ListAudioOutputs, os),
+            StatusPopoverKind::Network => {
+                self.request(ServiceCommand::QueryNetwork { scan: true }, os)
+            }
+            StatusPopoverKind::Battery => self.request(ServiceCommand::QueryPower, os),
+            StatusPopoverKind::ControlCenter => {
+                self.request(ServiceCommand::QueryNetwork { scan: false }, os)
+            }
+            StatusPopoverKind::Calendar => {}
+        }
     }
 
     /// Updates hover state or active volume slider drag when the cursor moves.
@@ -429,6 +542,7 @@ impl StatusBarController {
             StatusPopoverHit::VolumeSlider(_) => {
                 if let Some(pop) = self.popover.as_mut() {
                     pop.dragging_volume = true;
+                    pop.sent_volume = None;
                 }
                 if let Some(pct) = layout.volume_percent_at(px) {
                     self.apply_volume_percent(pct, os);
@@ -452,14 +566,11 @@ impl StatusBarController {
 
     fn apply_volume_percent(&mut self, percent: u8, os: &dyn OsBridge) {
         let pct = percent.min(100);
-        let unchanged = self
-            .volume
-            .is_some_and(|v| v.percent == pct && (pct == 0 || !v.muted));
-        if unchanged {
+        // Compared with what this press sent, never with `self.volume`: another app may have
+        // changed the volume since it was last read.
+        let Some(pop) = self.popover.as_mut() else { return };
+        if pop.sent_volume.replace(pct) == Some(pct) {
             return;
-        }
-        if let Err(err) = os.set_volume_percent(pct) {
-            tracing::warn!("failed to set volume to {pct}%: {err}");
         }
         let muted = if pct > 0 {
             false
@@ -467,6 +578,7 @@ impl StatusBarController {
             self.volume.is_some_and(|v| v.muted)
         };
         self.volume = Some(VolumeStatus { percent: pct, muted });
+        self.request(ServiceCommand::SetVolume(pct), os);
     }
 
     fn execute_action(
@@ -478,56 +590,39 @@ impl StatusBarController {
         match action {
             StatusPopoverAction::ToggleMute => {
                 let next_muted = !self.volume.is_some_and(|v| v.muted);
-                if let Err(err) = os.set_volume_muted(next_muted) {
-                    tracing::warn!("failed to toggle mute: {err}");
-                }
                 let pct = self.volume.map(|v| v.percent).unwrap_or(50);
                 self.volume = Some(VolumeStatus {
                     percent: pct,
                     muted: next_muted,
                 });
+                self.request(ServiceCommand::SetMuted(next_muted), os);
                 StatusPopoverEffect::None
             }
             StatusPopoverAction::SelectAudioOutput(id) => {
-                if let Err(err) = os.set_default_audio_output(&id) {
-                    tracing::warn!("failed to switch audio output: {err}");
+                for device in self.audio_outputs.iter_mut().flatten() {
+                    device.is_default = device.id == id;
                 }
-                self.audio_outputs = os.list_audio_outputs();
-                self.volume = os.query_volume_status();
+                self.request(ServiceCommand::SelectAudioOutput(id), os);
                 StatusPopoverEffect::None
             }
             StatusPopoverAction::ConnectWifi(ssid) => {
-                if let Err(err) = os.connect_wifi(&ssid) {
-                    tracing::warn!("failed to connect Wi-Fi '{ssid}': {err}");
-                }
-                self.network = os.query_network_status();
-                self.network_details = os.query_network_details(false);
-                if let Some(pop) = self.popover.as_mut() {
-                    pop.wifi_rescan_timer = Some(2.0);
+                // Connecting again would drop the current connection first.
+                let networks = &self.network_details.wifi_networks;
+                if !networks.iter().any(|n| n.connected && n.ssid == ssid) {
+                    self.request(ServiceCommand::ConnectWifi(ssid), os);
                 }
                 StatusPopoverEffect::None
             }
             StatusPopoverAction::DisconnectWifi => {
-                if let Err(err) = os.disconnect_wifi() {
-                    tracing::warn!("failed to disconnect Wi-Fi: {err}");
-                }
-                self.network = os.query_network_status();
-                self.network_details = os.query_network_details(false);
+                self.request(ServiceCommand::DisconnectWifi, os);
                 StatusPopoverEffect::None
             }
             StatusPopoverAction::RefreshWifi => {
-                self.network = os.query_network_status();
-                self.network_details = os.query_network_details(true);
-                if let Some(pop) = self.popover.as_mut() {
-                    pop.wifi_rescan_timer = Some(2.0);
-                }
+                self.request(ServiceCommand::QueryNetwork { scan: true }, os);
                 StatusPopoverEffect::None
             }
             StatusPopoverAction::SelectPowerPlan(plan_id) => {
-                if let Err(err) = os.set_power_plan(&plan_id) {
-                    tracing::warn!("failed to switch power plan: {err}");
-                }
-                self.power_details = os.query_power_details();
+                self.request(ServiceCommand::SetPowerPlan(plan_id), os);
                 StatusPopoverEffect::None
             }
             StatusPopoverAction::SwitchPopover(next_kind) => {
@@ -739,31 +834,31 @@ mod tests {
 
         // Network opens Network popover
         let net = scene.item(StatusItemKind::Network).unwrap().rect;
-        assert!(ctrl.handle_click(&scene, net.center_x(), net.center_y(), &os));
+        assert!(ctrl.handle_click(&scene, net.center_x(), net.center_y(), &os).is_some());
         assert_eq!(ctrl.active_popover_kind(), Some(StatusPopoverKind::Network));
 
         // Volume switches directly to Sound popover (distinct from Network!)
         let vol = scene.item(StatusItemKind::Volume).unwrap().rect;
-        assert!(ctrl.handle_click(&scene, vol.center_x(), vol.center_y(), &os));
+        assert!(ctrl.handle_click(&scene, vol.center_x(), vol.center_y(), &os).is_some());
         assert_eq!(ctrl.active_popover_kind(), Some(StatusPopoverKind::Sound));
 
         // Battery opens Battery popover
         let bat = scene.item(StatusItemKind::Battery).unwrap().rect;
-        assert!(ctrl.handle_click(&scene, bat.center_x(), bat.center_y(), &os));
+        assert!(ctrl.handle_click(&scene, bat.center_x(), bat.center_y(), &os).is_some());
         assert_eq!(ctrl.active_popover_kind(), Some(StatusPopoverKind::Battery));
 
         // Control Center opens ControlCenter popover
         let cc = scene.item(StatusItemKind::ControlCenter).unwrap().rect;
-        assert!(ctrl.handle_click(&scene, cc.center_x(), cc.center_y(), &os));
+        assert!(ctrl.handle_click(&scene, cc.center_x(), cc.center_y(), &os).is_some());
         assert_eq!(ctrl.active_popover_kind(), Some(StatusPopoverKind::ControlCenter));
 
         // Clock opens Calendar popover
         let clk = scene.item(StatusItemKind::Clock).unwrap().rect;
-        assert!(ctrl.handle_click(&scene, clk.center_x(), clk.center_y(), &os));
+        assert!(ctrl.handle_click(&scene, clk.center_x(), clk.center_y(), &os).is_some());
         assert_eq!(ctrl.active_popover_kind(), Some(StatusPopoverKind::Calendar));
 
         // Clicking Clock again toggles it closed
-        assert!(ctrl.handle_click(&scene, clk.center_x(), clk.center_y(), &os));
+        assert!(ctrl.handle_click(&scene, clk.center_x(), clk.center_y(), &os).is_some());
         assert_eq!(ctrl.active_popover_kind(), None);
 
         // Never opened Windows Quick Settings (zero bottom-screen flicker!)
@@ -771,7 +866,7 @@ mod tests {
 
         // TrayOverflow ("^") still opens Explorer's hidden icons flyout
         let tray = scene.item(StatusItemKind::TrayOverflow).unwrap().rect;
-        assert!(ctrl.handle_click(&scene, tray.center_x(), tray.center_y(), &os));
+        assert!(ctrl.handle_click(&scene, tray.center_x(), tray.center_y(), &os).is_some());
         assert_eq!(os.state.lock().opened_flyouts, vec![StatusFlyout::TrayOverflow]);
     }
 
@@ -779,6 +874,7 @@ mod tests {
     fn flyouts_are_anchored_under_the_icons_in_physical_pixels() {
         let ctrl = StatusBarController {
             network: NetworkStatus::Ethernet,
+            indicators_ready: true,
             ..StatusBarController::new()
         };
         let atlas = TextureAtlas::new(512, 512);
@@ -826,6 +922,214 @@ mod tests {
             ]
         );
         assert_eq!(scene.items[1].symbol, Some(StatusSymbol::Ethernet));
+    }
+
+    fn open(ctrl: &mut StatusBarController, kind: StatusPopoverKind, os: &dyn OsBridge) {
+        ctrl.refresh_os(os);
+        ctrl.open_popover(kind, Rect::new(1700.0, 8.0, 24.0, 24.0), os);
+    }
+
+    fn act(ctrl: &mut StatusBarController, action: StatusPopoverAction, os: &dyn OsBridge) {
+        assert_eq!(ctrl.execute_action(action, None, os), StatusPopoverEffect::None);
+    }
+
+    fn model(ctrl: &StatusBarController) -> StatusPopoverModel {
+        let atlas = TextureAtlas::new(512, 512);
+        let now = Local::now();
+        let scene = ctrl.build_scene(1920.0, 8.0, now, true, &atlas, None);
+        ctrl.build_popover_model(&scene, 8.0, now, true).unwrap()
+    }
+
+    /// Runs `tick` like the UI loop until `done`.
+    fn tick_until(
+        ctrl: &mut StatusBarController,
+        os: &dyn OsBridge,
+        done: impl Fn(&StatusBarController) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(ctrl) {
+            assert!(Instant::now() < deadline, "timed out");
+            ctrl.tick(0.0, Instant::now(), os);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn wifi_scan_results_arrive_on_time_even_when_ticks_are_rare() {
+        let os = MockOsBridge::new();
+        let mut ctrl = StatusBarController::new();
+        open(&mut ctrl, StatusPopoverKind::Network, &os);
+        assert_eq!(os.state.lock().network_queries, vec![true], "scan requested");
+        assert!(ctrl.has_pending_work(), "the loop must keep ticking");
+        let t0 = Instant::now();
+        while ctrl.tick(0.05, t0, &os) {} // open animation done
+
+        // The scan finds a new network. One late tick is enough, whatever its capped `dt` says.
+        os.state.lock().wifi_networks[0].ssid = "Vizinho".into();
+        assert!(ctrl.tick(0.05, t0 + Duration::from_millis(2_500), &os), "redraw");
+        assert_eq!(os.state.lock().network_queries, vec![true, false]);
+        assert_eq!(model(&ctrl).wifi_networks[0].ssid, "Vizinho");
+        assert!(!ctrl.tick(0.05, t0 + Duration::from_millis(2_550), &os), "idle again");
+
+        ctrl.close_popover();
+        assert!(!ctrl.has_pending_work());
+    }
+
+    #[test]
+    fn slow_disconnection_and_outside_changes_reach_the_open_popover() {
+        let os = MockOsBridge::new();
+        os.state.lock().finish_wifi_change(Some("Casa_5G"));
+        os.state.lock().wifi_changes_pending = true;
+        for kind in [StatusPopoverKind::Network, StatusPopoverKind::ControlCenter] {
+            let mut ctrl = StatusBarController::new();
+            open(&mut ctrl, kind, &os);
+            ctrl.popover.as_mut().unwrap().network_requery_at = None; // (the opening scan's)
+            act(&mut ctrl, StatusPopoverAction::DisconnectWifi, &os);
+            assert!(ctrl.popover.as_ref().unwrap().network_requery_at.is_some());
+            // WLAN only accepted the request: still connected.
+            assert!(model(&ctrl).network_connected);
+            os.state.lock().finish_wifi_change(None);
+            let t0 = Instant::now();
+            ctrl.tick(1.0, t0 + Duration::from_millis(2_100), &os);
+            let shown = model(&ctrl);
+            assert!(!shown.network_connected && shown.active_network_name.is_none(), "{kind:?}");
+            assert!(shown.wifi_networks.iter().all(|n| !n.connected));
+
+            // Windows reconnects by itself later: name and list follow the icon.
+            os.state.lock().finish_wifi_change(Some("Casa_5G"));
+            assert!(ctrl.tick(1.0, t0 + Duration::from_secs(8), &os));
+            let shown = model(&ctrl);
+            assert!(shown.network_is_wifi);
+            assert_eq!(shown.active_network_name.as_deref(), Some("Casa_5G"), "{kind:?}");
+            assert!(shown.wifi_networks.iter().any(|n| n.connected));
+        }
+    }
+
+    #[test]
+    fn connecting_to_the_current_network_does_nothing() {
+        let os = MockOsBridge::new();
+        os.state.lock().finish_wifi_change(Some("Casa_5G"));
+        let mut ctrl = StatusBarController::new();
+        open(&mut ctrl, StatusPopoverKind::Network, &os);
+        act(&mut ctrl, StatusPopoverAction::ConnectWifi("Casa_5G".into()), &os);
+        assert!(os.state.lock().connected_wifi_ssids.is_empty());
+        act(&mut ctrl, StatusPopoverAction::ConnectWifi("Escritorio".into()), &os);
+        assert_eq!(os.state.lock().connected_wifi_ssids, vec!["Escritorio"]);
+    }
+
+    #[test]
+    fn refused_or_empty_wifi_list_does_not_search_forever() {
+        use StatusPopoverWifiNotice as Notice;
+        for (access, notice) in [
+            (WifiListAccess::LocationDenied, Notice::LocationDenied),
+            (WifiListAccess::RadioOff, Notice::RadioOff),
+            (WifiListAccess::Unavailable, Notice::Unavailable),
+        ] {
+            let os = MockOsBridge::new();
+            os.state.lock().wifi_networks.clear();
+            os.state.lock().wifi_access = access;
+            let mut ctrl = StatusBarController::new();
+            open(&mut ctrl, StatusPopoverKind::Network, &os);
+            assert_eq!(model(&ctrl).wifi_notice, notice);
+        }
+        let os = MockOsBridge::new();
+        os.state.lock().wifi_networks.clear();
+        let mut ctrl = StatusBarController::new();
+        open(&mut ctrl, StatusPopoverKind::Network, &os);
+        assert_eq!(model(&ctrl).wifi_notice, Notice::Searching, "the scan is running");
+        ctrl.tick(1.0, Instant::now() + Duration::from_secs(3), &os);
+        assert_eq!(model(&ctrl).wifi_notice, Notice::NoneFound);
+    }
+
+    #[test]
+    fn switching_the_audio_output_shows_the_volume_of_the_new_device() {
+        let os = MockOsBridge::new();
+        let headset = VolumeStatus { percent: 23, muted: true };
+        os.state.lock().device_volumes.insert("out:headset".into(), headset);
+        let mut ctrl = StatusBarController::new();
+        open(&mut ctrl, StatusPopoverKind::Sound, &os);
+        assert_ne!(ctrl.volume, Some(headset));
+        act(&mut ctrl, StatusPopoverAction::SelectAudioOutput("out:headset".into()), &os);
+        assert_eq!(ctrl.volume, Some(headset));
+        let shown = model(&ctrl);
+        assert_eq!((shown.volume_percent, shown.volume_muted), (Some(23), true));
+        assert!(shown.audio_outputs.iter().all(|d| d.is_default == (d.id == "out:headset")));
+    }
+
+    #[test]
+    fn slider_press_always_reaches_windows_and_outside_changes_show_up() {
+        let os = MockOsBridge::new();
+        let mut ctrl = StatusBarController::new();
+        open(&mut ctrl, StatusPopoverKind::Sound, &os);
+        let shown = ctrl.volume.unwrap().percent;
+        // Another app changes the volume; the user clicks where the slider still is.
+        os.state.lock().volume = Some(VolumeStatus { percent: 5, muted: false });
+        ctrl.popover.as_mut().unwrap().dragging_volume = true;
+        ctrl.apply_volume_percent(shown, &os);
+        ctrl.apply_volume_percent(shown, &os);
+        assert_eq!(os.state.lock().set_volume_calls, vec![shown], "sent, once per value");
+        assert_eq!(os.state.lock().volume.unwrap().percent, shown);
+        ctrl.on_mouse_up();
+
+        // With the popover open, a change made elsewhere shows within half a second.
+        os.state.lock().volume = Some(VolumeStatus { percent: 61, muted: false });
+        assert!(ctrl.tick(1.0, Instant::now() + LIVE_REFRESH_EVERY, &os));
+        assert_eq!(model(&ctrl).volume_percent, Some(61));
+    }
+
+    #[test]
+    fn slow_drivers_never_block_the_popover_nor_the_slider() {
+        let os = Arc::new(MockOsBridge::new());
+        os.state.lock().service_delay = Duration::from_millis(80);
+        let mut ctrl = StatusBarController::new();
+        ctrl.start_services(os.clone(), Arc::new(|| {}));
+
+        let start = Instant::now();
+        for kind in [
+            StatusPopoverKind::Network,
+            StatusPopoverKind::ControlCenter,
+            StatusPopoverKind::Battery,
+            StatusPopoverKind::Sound,
+        ] {
+            open(&mut ctrl, kind, os.as_ref());
+        }
+        assert!(model(&ctrl).audio_outputs_loading);
+        ctrl.popover.as_mut().unwrap().dragging_volume = true;
+        for pct in 0..=90 {
+            ctrl.apply_volume_percent(pct, os.as_ref());
+            ctrl.tick(0.016, Instant::now(), os.as_ref());
+            assert_eq!(ctrl.volume.unwrap().percent, pct, "the thumb follows the cursor");
+        }
+        ctrl.on_mouse_up();
+        // Old values still on their way never pull the thumb back.
+        ctrl.refresh_os(os.as_ref());
+        assert_eq!(ctrl.volume.unwrap().percent, 90);
+
+        tick_until(&mut ctrl, os.as_ref(), |c| {
+            !c.services.is_busy(Lane::Audio) && !c.services.has_updates() && !c.volume_outdated
+        });
+        assert_eq!(ctrl.volume.unwrap().percent, 90);
+        assert!(!model(&ctrl).audio_outputs.is_empty() && !model(&ctrl).audio_outputs_loading);
+        let state = os.state.lock();
+        assert_eq!(state.volume.unwrap().percent, 90);
+        // At most one per finished call, however fast the cursor moves.
+        let most = start.elapsed().as_millis() / 80 + 2;
+        assert!(state.set_volume_calls.len() as u128 <= most, "{:?}", state.set_volume_calls);
+        let ui = std::thread::current().id();
+        assert!(state.service_threads.iter().all(|&id| id != ui));
+    }
+
+    #[test]
+    fn network_icon_waits_for_the_first_reading() {
+        let os = MockOsBridge::new();
+        os.state.lock().indicators_pending = true;
+        os.state.lock().network = NetworkStatus::Disconnected;
+        let mut ctrl = StatusBarController::new();
+        ctrl.refresh_os(&os);
+        assert_eq!(ctrl.content(Local::now(), true).network, None);
+        os.state.lock().indicators_pending = false;
+        ctrl.refresh_os(&os);
+        assert_eq!(ctrl.content(Local::now(), true).network, Some(StatusSymbol::WifiOff));
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use crate::status_pill::{StatusBarController, StatusPopoverEffect};
+use crate::status_services::{AutostartSync, WakeFn};
 use chrono::Local;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use dock_core::{
@@ -215,7 +216,9 @@ pub struct DockController {
     icons_dirty: bool,
     poll_timings: PollTimings,
     save_pending: Option<f32>,
-    applied_autostart: Option<bool>,
+    autostart: AutostartSync,
+    /// When the wait for the first network/volume reading started.
+    indicators_wait_since: Option<Instant>,
     applied_corner_rounding: Option<bool>,
     icons_dark: Option<bool>,
     menu_has_focus: bool,
@@ -273,9 +276,9 @@ impl DockController {
         let (settings_tx, settings_rx) = unbounded();
         let mut atlas = TextureAtlas::new(2048, 2048);
         atlas.set_text_scale(metrics.dpi_scale.max(1.0));
-        // When the runtime defers initial autostart sync until after the first frame, mark the
-        // initial value as applied so startup does not block on COM Task Scheduler I/O before
-        // the Dock is visible; subsequent user toggles still apply immediately.
+        // The runtime defers the initial autostart sync to `start_background_services`, so that
+        // Task Scheduler COM I/O never delays the first frame; user toggles still apply
+        // immediately.
         let initial_autostart = defer_initial_autostart.then_some(state.config.start_with_windows);
         let mut ctrl = Self {
             os: os.clone(),
@@ -314,7 +317,8 @@ impl DockController {
             icons_dirty: true,
             poll_timings: PollTimings::new(),
             save_pending: None,
-            applied_autostart: initial_autostart,
+            autostart: AutostartSync::new(initial_autostart),
+            indicators_wait_since: None,
             applied_corner_rounding: None,
             icons_dark: None,
             menu_has_focus: false,
@@ -391,14 +395,44 @@ impl DockController {
             self.os.set_window_corner_rounding(corners);
             self.applied_corner_rounding = Some(corners);
         }
-        // The Run key is only rewritten when the option actually changes.
-        let autostart = self.state.config.start_with_windows;
-        if self.applied_autostart != Some(autostart) {
-            match self.os.set_autostart(autostart, &self.exe_path) {
-                Ok(()) => self.applied_autostart = Some(autostart),
-                Err(err) => tracing::warn!("failed to update Windows autostart registry: {err}"),
-            }
+        self.sync_autostart(Instant::now());
+    }
+
+    /// Only writes when the option actually changed (or an earlier write failed).
+    fn sync_autostart(&mut self, now: Instant) {
+        self.autostart.sync(
+            self.state.config.start_with_windows,
+            &self.exe_path,
+            now,
+            self.os.as_ref(),
+        );
+    }
+
+    /// Once the Dock is visible: blocking OS services (autostart, audio, Wi-Fi, power plans) run
+    /// on worker threads from now on, and the deferred autostart sync starts. `wake` must make
+    /// the UI thread run its loop again; it is called from the workers.
+    pub fn start_background_services(&mut self, wake: WakeFn) {
+        self.status_bar.start_services(self.os.clone(), wake);
+        self.autostart.start(self.os.clone());
+        self.sync_autostart(Instant::now());
+    }
+
+    /// Before the Dock ends: an autostart change made just now must not be lost.
+    pub fn finish_background_services(&self, timeout: Duration) {
+        if !self.autostart.finish(timeout) {
+            tracing::warn!("autostart update still running after {timeout:?}");
         }
+    }
+
+    /// Shortly after startup: `(redraw, check again soon)`. The network and volume readings come
+    /// from a background thread that may need several seconds right after a cold boot.
+    pub fn poll_initial_status(&mut self, now: Instant) -> (bool, bool) {
+        let ready = self.os.status_indicators_ready();
+        let first = self.indicators_wait_since.is_none();
+        let since = *self.indicators_wait_since.get_or_insert(now);
+        let redraw = (ready || first) && self.poll_os_state();
+        // Past this, the regular 5 s status poll is enough.
+        (redraw, !ready && now.duration_since(since) < Duration::from_secs(60))
     }
 
     /// Reserves (or releases) the top strip for the Dynamic Island; re-applies the work area
@@ -500,6 +534,7 @@ impl DockController {
             || self.save_pending.is_some()
             || !self.settings_rx.is_empty()
             || !self.pending_thumbnail_uploads.is_empty()
+            || self.status_bar.has_pending_work()
     }
 
     /// Refreshes all OS state immediately (startup, display/theme change, and unit tests).
@@ -526,6 +561,7 @@ impl DockController {
         );
         let prev_rb = self.state.recycle_bin.clone();
         let prev_status = (
+            self.status_bar.indicators_ready,
             self.status_bar.power,
             self.status_bar.network,
             self.status_bar.volume,
@@ -566,6 +602,7 @@ impl DockController {
             // Explorer shows its hidden taskbar again now and then (its hook hides it at once).
             self.os.enforce_native_taskbar_hidden();
             self.status_bar.refresh_os(self.os.as_ref());
+            self.sync_autostart(now);
             self.last_status_poll = Some(now);
             if let Some(s) = t0 {
                 status_us = s.elapsed().as_micros() as u64;
@@ -637,6 +674,7 @@ impl DockController {
         let rb_changed = prev_rb != self.state.recycle_bin;
         let status_changed = prev_status
             != (
+                self.status_bar.indicators_ready,
                 self.status_bar.power,
                 self.status_bar.network,
                 self.status_bar.volume,
@@ -964,7 +1002,12 @@ impl DockController {
             && let Some(ref bar) = self.last_status_bar
         {
             let was_open = self.status_bar.is_popover_open();
-            if self.status_bar.handle_click(bar, px, py, self.os.as_ref()) {
+            if let Some(effect) = self.status_bar.handle_click(bar, px, py, self.os.as_ref()) {
+                // "^" with a popover open: giving the focus back to the previous window would
+                // close the tray flyout that just opened.
+                if was_open && effect == StatusPopoverEffect::FocusMoved {
+                    self.focus_moved_by_action = true;
+                }
                 if !was_open && self.status_bar.is_popover_open() {
                     self.menu_prev_foreground = self
                         .os
@@ -1821,8 +1864,9 @@ impl DockController {
             }
         }
         self.ensure_item_icons_loaded();
+        let popover_anim = self.status_bar.tick(dt, Instant::now(), self.os.as_ref());
+        self.state.status_popover_open = self.status_bar.is_popover_open();
         let animating = self.state.tick(dt);
-        let popover_anim = self.status_bar.tick(dt, self.os.as_ref());
         self.refresh_preview_thumbnails_if_needed();
         let layout = self.state.compute_layout();
         let now = Local::now();
@@ -2757,6 +2801,109 @@ mod tests {
         assert!(!ctrl.status_bar.is_popover_open());
         assert!(mock.state.lock().opened_flyouts.is_empty());
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn status_icon(ctrl: &DockController, kind: dock_render::StatusItemKind) -> (f32, f32) {
+        let r = ctrl.last_status_bar.as_ref().unwrap().item(kind).unwrap().rect;
+        (r.center_x(), r.center_y())
+    }
+
+    #[test]
+    fn open_network_popover_keeps_the_loop_ticking() {
+        use dock_render::StatusItemKind;
+        let (mut ctrl, _mock, dir) = make_controller();
+        assert!(!ctrl.has_pending_tick_work());
+        let network = status_icon(&ctrl, StatusItemKind::Network);
+        click(&mut ctrl, network, Modifiers::NONE);
+        assert!(ctrl.has_pending_tick_work());
+        assert!(ctrl.on_key(MenuKey::Escape));
+        ctrl.tick_and_build_scene(0.016);
+        assert!(!ctrl.has_pending_tick_work());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_autostart_sync_is_retried_by_the_status_poll() {
+        let (mut ctrl, mock, dir) = make_controller();
+        mock.state.lock().autostart_failures = 1;
+        ctrl.state.config.start_with_windows = false;
+        ctrl.apply_os_policies();
+        assert_eq!(mock.state.lock().set_autostart_calls, 2);
+        assert!(mock.state.lock().autostart_enabled, "refused");
+        ctrl.poll_os_state_scheduled(Instant::now() + Duration::from_secs(40), false);
+        assert_eq!(mock.state.lock().set_autostart_calls, 3);
+        assert!(!mock.state.lock().autostart_enabled);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn initial_status_check_repeats_until_the_indicators_are_ready() {
+        let (mut ctrl, mock, dir) = make_controller();
+        mock.state.lock().indicators_pending = true;
+        ctrl.poll_os_state();
+        let t0 = Instant::now();
+        assert!(ctrl.poll_initial_status(t0).1, "not ready: check again");
+        assert_eq!(ctrl.poll_initial_status(t0 + Duration::from_secs(4)), (false, true));
+        mock.state.lock().indicators_pending = false;
+        assert_eq!(ctrl.poll_initial_status(t0 + Duration::from_secs(5)), (true, false));
+        // A reading that never comes does not keep the timer alive.
+        mock.state.lock().indicators_pending = true;
+        assert!(!ctrl.poll_initial_status(t0 + Duration::from_secs(61)).1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn window_preview_never_opens_under_a_status_popover() {
+        use dock_render::StatusItemKind;
+        let (mut ctrl, mock, dir) = make_controller();
+        mock.state.lock().windows =
+            vec![window(21, "Notas", r"C:\Windows\System32\notepad.exe", false)];
+        ctrl.refresh_windows();
+        let notepad = item_center(&ctrl, "notepad");
+        ctrl.on_mouse_move(notepad.0, notepad.1);
+        ctrl.tick_and_build_scene(0.016);
+        assert!(ctrl.last_scene.as_ref().unwrap().window_preview.is_some(), "control");
+
+        let volume = status_icon(&ctrl, StatusItemKind::Volume);
+        click(&mut ctrl, volume, Modifiers::NONE);
+        ctrl.on_mouse_move(notepad.0, notepad.1);
+        for _ in 0..30 {
+            ctrl.tick_and_build_scene(0.016);
+        }
+        let scene = ctrl.last_scene.as_ref().unwrap();
+        assert!(scene.status_popover.is_some());
+        assert!(scene.window_preview.is_none() && scene.thumbnail_sprites.is_empty());
+        assert_eq!(ctrl.state.preview_item_id, None);
+
+        ctrl.on_key(MenuKey::Escape);
+        ctrl.tick_and_build_scene(0.016);
+        assert!(ctrl.last_scene.as_ref().unwrap().window_preview.is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn opening_the_tray_flyout_from_a_popover_keeps_its_focus() {
+        use dock_render::StatusItemKind;
+        let (mut ctrl, mock, dir) = make_controller();
+        mock.state.lock().foreground = Some(77);
+        let tray = status_icon(&ctrl, StatusItemKind::TrayOverflow);
+        let volume = status_icon(&ctrl, StatusItemKind::Volume);
+
+        click(&mut ctrl, volume, Modifiers::NONE);
+        assert_eq!(ctrl.take_focus_request(), FocusRequest::TakeForMenu);
+        click(&mut ctrl, tray, Modifiers::NONE);
+        assert_eq!(mock.state.lock().opened_flyouts, vec![dock_win32::StatusFlyout::TrayOverflow]);
+        assert_eq!(ctrl.take_focus_request(), FocusRequest::None);
+
+        // Without a popover there was no focus to give back, and nothing is left over: closing
+        // the next popover returns to the previous window as usual.
+        click(&mut ctrl, tray, Modifiers::NONE);
+        assert_eq!(ctrl.take_focus_request(), FocusRequest::None);
+        click(&mut ctrl, volume, Modifiers::NONE);
+        assert_eq!(ctrl.take_focus_request(), FocusRequest::TakeForMenu);
+        click(&mut ctrl, volume, Modifiers::NONE);
+        assert_eq!(ctrl.take_focus_request(), FocusRequest::RestorePrevious(Some(77)));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

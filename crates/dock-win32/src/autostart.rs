@@ -33,16 +33,48 @@ pub fn same_exe_path(a: &str, b: &str) -> bool {
     norm(a).eq_ignore_ascii_case(norm(b))
 }
 
+/// Whether a task's user (`UserId` of its principal or logon trigger) is the current user. Task
+/// Scheduler reports it either as the string SID or as an account name, so the names are only
+/// compared through `resolve_sid` when they do not match as text.
+pub fn same_task_user(
+    task_user: &str,
+    current_sid: &str,
+    current_sam: Option<&str>,
+    resolve_sid: impl FnOnce(&str) -> Option<String>,
+) -> bool {
+    let task_user = task_user.trim();
+    if task_user.is_empty() {
+        return false;
+    }
+    if task_user.eq_ignore_ascii_case(current_sid)
+        || current_sam.is_some_and(|sam| sam.contains('\\') && task_user.eq_ignore_ascii_case(sam))
+    {
+        return true;
+    }
+    // Another SID is another user: no account lookup needed.
+    !task_user.to_ascii_uppercase().starts_with("S-1-")
+        && resolve_sid(task_user).is_some_and(|sid| sid.eq_ignore_ascii_case(current_sid))
+}
+
 #[cfg(windows)]
 mod imp {
-    use super::{format_sam_user, same_exe_path, NORMAL_TASK_PRIORITY, TASK_NAME};
+    use super::{
+        format_sam_user, same_exe_path, same_task_user, NORMAL_TASK_PRIORITY, TASK_NAME,
+    };
     use crate::error::{OsError, OsResult};
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
     use windows::core::{w, BSTR, Interface, PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{VARIANT_FALSE, VARIANT_TRUE};
+    use windows::Win32::Foundation::{
+        CloseHandle, LocalFree, ERROR_FILE_NOT_FOUND, HANDLE, HLOCAL, VARIANT_FALSE, VARIANT_TRUE,
+    };
     use windows::Win32::Security::Authentication::Identity::{GetUserNameExW, NameSamCompatible};
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Security::{
+        GetTokenInformation, LookupAccountNameW, TokenUser, PSID, SID_NAME_USE, TOKEN_QUERY,
+        TOKEN_USER,
+    };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
     };
@@ -51,10 +83,11 @@ mod imp {
         HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ,
     };
     use windows::Win32::System::TaskScheduler::{
-        IExecAction, ILogonTrigger, ITaskFolder, ITaskService, TaskScheduler, TASK_ACTION_EXEC,
+        IExecAction, ILogonTrigger, ITaskDefinition, ITaskFolder, ITaskService, TaskScheduler, TASK_ACTION_EXEC,
         TASK_CREATE_OR_UPDATE, TASK_INSTANCES_IGNORE_NEW, TASK_LOGON_INTERACTIVE_TOKEN,
         TASK_RUNLEVEL_LUA, TASK_TRIGGER_LOGON,
     };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows::Win32::System::Variant::VARIANT;
 
     const RUN_SUBKEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
@@ -87,6 +120,109 @@ mod imp {
         )
     }
 
+    fn sid_to_string(sid: PSID) -> Option<String> {
+        unsafe {
+            let mut raw = PWSTR::null();
+            ConvertSidToStringSidW(sid, &mut raw).ok()?;
+            let text = raw.to_string().ok();
+            let _ = LocalFree(Some(HLOCAL(raw.0.cast())));
+            text
+        }
+    }
+
+    /// String SID of the user this process runs as.
+    fn current_user_sid() -> Option<String> {
+        unsafe {
+            let mut token = HANDLE::default();
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+            let mut size = 0u32;
+            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut size);
+            // u64 storage keeps TOKEN_USER aligned.
+            let mut buf = vec![0u64; (size as usize).div_ceil(8).max(1)];
+            let read = GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buf.as_mut_ptr().cast()),
+                (buf.len() * 8) as u32,
+                &mut size,
+            );
+            let _ = CloseHandle(token);
+            read.ok()?;
+            sid_to_string((*(buf.as_ptr() as *const TOKEN_USER)).User.Sid)
+        }
+    }
+
+    fn account_sid(account: &str) -> Option<String> {
+        let account = BSTR::from(account);
+        let name = PCWSTR(account.as_ptr());
+        let (mut sid_len, mut domain_len) = (0u32, 0u32);
+        let mut kind = SID_NAME_USE::default();
+        unsafe {
+            let _ = LookupAccountNameW(
+                PCWSTR::null(),
+                name,
+                None,
+                &mut sid_len,
+                None,
+                &mut domain_len,
+                &mut kind,
+            );
+            if sid_len == 0 {
+                return None;
+            }
+            let mut sid = vec![0u64; (sid_len as usize).div_ceil(8)];
+            let mut domain = vec![0u16; domain_len.max(1) as usize];
+            let psid = PSID(sid.as_mut_ptr().cast());
+            LookupAccountNameW(
+                PCWSTR::null(),
+                name,
+                Some(psid),
+                &mut sid_len,
+                Some(PWSTR(domain.as_mut_ptr())),
+                &mut domain_len,
+                &mut kind,
+            )
+            .ok()?;
+            sid_to_string(psid)
+        }
+    }
+
+    /// The task runs as the current user and at least one enabled logon trigger is theirs.
+    fn starts_at_current_user_logon(def: &ITaskDefinition) -> bool {
+        // Unknown current user: the registration below cannot be more specific either.
+        let Some(sid) = current_user_sid() else {
+            return true;
+        };
+        let sam = current_sam_user();
+        let is_current = |user: &BSTR| {
+            same_task_user(&user.to_string(), &sid, sam.as_deref(), account_sid)
+        };
+        unsafe {
+            let mut user = BSTR::new();
+            if def.Principal().and_then(|p| p.UserId(&mut user)).is_err() || !is_current(&user) {
+                return false;
+            }
+            let Ok(triggers) = def.Triggers() else {
+                return false;
+            };
+            let mut count = 0i32;
+            if triggers.Count(&mut count).is_err() {
+                return false;
+            }
+            (1..=count).any(|i| {
+                let Ok(logon) = triggers.get_Item(i).and_then(|t| t.cast::<ILogonTrigger>()) else {
+                    return false;
+                };
+                let mut enabled = VARIANT_FALSE;
+                let mut user = BSTR::new();
+                logon.Enabled(&mut enabled).is_ok()
+                    && enabled == VARIANT_TRUE
+                    && logon.UserId(&mut user).is_ok()
+                    && is_current(&user)
+            })
+        }
+    }
+
     fn connect_root_folder() -> Result<(ITaskService, ITaskFolder), windows::core::Error> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -99,11 +235,12 @@ mod imp {
         }
     }
 
-    /// Checks whether the scheduled task already exists, is enabled, runs at normal priority
-    /// without battery/time limits, and launches `executable_path`.
-    fn task_already_matches(folder: &ITaskFolder, executable_path: &str) -> bool {
+    /// Checks whether the scheduled task already exists, is enabled, starts at the current user's
+    /// logon, runs at normal priority without battery/time limits, and launches
+    /// `executable_path`.
+    fn task_already_matches(folder: &ITaskFolder, task_name: &str, executable_path: &str) -> bool {
         unsafe {
-            let Ok(task) = folder.GetTask(&BSTR::from(TASK_NAME)) else {
+            let Ok(task) = folder.GetTask(&BSTR::from(task_name)) else {
                 return false;
             };
             if task.Enabled().ok() != Some(VARIANT_TRUE) {
@@ -130,6 +267,9 @@ mod imp {
             {
                 return false;
             }
+            if !starts_at_current_user_logon(&def) {
+                return false;
+            }
             let Ok(actions) = def.Actions() else {
                 return false;
             };
@@ -147,9 +287,12 @@ mod imp {
         }
     }
 
-    fn register_logon_task(executable_path: &str) -> Result<(), windows::core::Error> {
+    fn register_logon_task(
+        task_name: &str,
+        executable_path: &str,
+    ) -> Result<(), windows::core::Error> {
         let (service, folder) = connect_root_folder()?;
-        if task_already_matches(&folder, executable_path) {
+        if task_already_matches(&folder, task_name, executable_path) {
             return Ok(());
         }
         let user = current_sam_user();
@@ -200,7 +343,7 @@ mod imp {
 
             let empty = VARIANT::default();
             folder.RegisterTaskDefinition(
-                &BSTR::from(TASK_NAME),
+                &BSTR::from(task_name),
                 &task_def,
                 TASK_CREATE_OR_UPDATE.0,
                 &empty,
@@ -209,15 +352,20 @@ mod imp {
                 &empty,
             )?;
         }
-        tracing::info!("registered immediate logon scheduled task '{TASK_NAME}'");
+        tracing::info!("registered immediate logon scheduled task '{task_name}'");
         Ok(())
     }
 
-    fn delete_logon_task() {
-        if let Ok((_service, folder)) = connect_root_folder() {
-            unsafe {
-                let _ = folder.DeleteTask(&BSTR::from(TASK_NAME), 0);
-            }
+    /// Succeeds only when the task is really gone (or never existed).
+    fn delete_logon_task(task_name: &str) -> Result<(), windows::core::Error> {
+        let (_service, folder) = connect_root_folder()?;
+        ignore_missing(unsafe { folder.DeleteTask(&BSTR::from(task_name), 0) })
+    }
+
+    fn ignore_missing(deleted: Result<(), windows::core::Error>) -> Result<(), windows::core::Error> {
+        match deleted {
+            Err(err) if err.code() == ERROR_FILE_NOT_FOUND.to_hresult() => Ok(()),
+            other => other,
         }
     }
 
@@ -253,12 +401,14 @@ mod imp {
                 );
                 RegSetValueExW(key, LEGACY_RUN_VALUE, Some(0), REG_SZ, Some(bytes)).ok()
             } else {
-                let _ = RegDeleteValueW(key, LEGACY_RUN_VALUE);
-                Ok(())
+                match RegDeleteValueW(key, LEGACY_RUN_VALUE) {
+                    ERROR_FILE_NOT_FOUND => Ok(()),
+                    rc => rc.ok(),
+                }
             };
             let _ = RegCloseKey(key);
             res.map_err(|e| OsError::Api {
-                context: "RegSetValueExW(DockWin11)",
+                context: "HKCU Run value (DockWin11)",
                 message: e.to_string(),
             })
         }
@@ -278,7 +428,7 @@ mod imp {
 
     pub fn set_autostart(enabled: bool, executable_path: &str) -> OsResult<()> {
         if enabled {
-            match register_logon_task(executable_path) {
+            match register_logon_task(TASK_NAME, executable_path) {
                 Ok(()) => {
                     // Remove the legacy HKCU\...\Run entry so Explorer does not launch a second
                     // instance after its StartupDelayInMSec window.
@@ -293,13 +443,131 @@ mod imp {
                 }
             }
         } else {
-            delete_logon_task();
-            set_run_registry(false, executable_path)
+            // Both are always attempted, and a leftover of either one is an error: the app would
+            // still start at the next logon.
+            let task = delete_logon_task(TASK_NAME).map_err(|e| OsError::Api {
+                context: "ITaskFolder::DeleteTask(WinDockIsland)",
+                message: e.to_string(),
+            });
+            let run_key = set_run_registry(false, executable_path);
+            task.and(run_key)
         }
     }
 
     pub fn is_autostart_enabled() -> OsResult<bool> {
         Ok(is_logon_task_enabled() || is_run_registry_enabled())
+    }
+
+    /// Real Task Scheduler tests, under a throwaway task name (never the app's own task).
+    /// `cargo xwin test ... -- --ignored autostart`
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows::Win32::Foundation::E_ACCESSDENIED;
+
+        /// Does not exist: harmless even if a leftover task ever fired.
+        const FAKE_EXE: &str = r"C:\win-dock-island-test\missing.exe";
+
+        struct TestTask(String);
+
+        impl TestTask {
+            fn new(tag: &str) -> Self {
+                let name = format!("WinDockIslandTest-{tag}-{}", std::process::id());
+                delete_logon_task(&name).unwrap();
+                Self(name)
+            }
+
+            fn exists(&self) -> bool {
+                let (_s, folder) = connect_root_folder().unwrap();
+                unsafe { folder.GetTask(&BSTR::from(self.0.as_str())) }.is_ok()
+            }
+
+            fn matches(&self) -> bool {
+                let (_s, folder) = connect_root_folder().unwrap();
+                task_already_matches(&folder, &self.0, FAKE_EXE)
+            }
+
+            /// Registers the task again after `change` edited its logon trigger.
+            fn edit_trigger(&self, change: impl FnOnce(&ILogonTrigger)) {
+                let (_s, folder) = connect_root_folder().unwrap();
+                let empty = VARIANT::default();
+                unsafe {
+                    let task = folder.GetTask(&BSTR::from(self.0.as_str())).unwrap();
+                    let def = task.Definition().unwrap();
+                    let trigger = def.Triggers().unwrap().get_Item(1).unwrap();
+                    change(&trigger.cast().unwrap());
+                    folder
+                        .RegisterTaskDefinition(
+                            &BSTR::from(self.0.as_str()),
+                            &def,
+                            TASK_CREATE_OR_UPDATE.0,
+                            &empty,
+                            &empty,
+                            TASK_LOGON_INTERACTIVE_TOKEN,
+                            &empty,
+                        )
+                        .unwrap();
+                }
+            }
+        }
+
+        impl Drop for TestTask {
+            fn drop(&mut self) {
+                let _ = delete_logon_task(&self.0);
+            }
+        }
+
+        #[test]
+        fn current_user_is_resolved_to_the_same_sid_from_token_and_account() {
+            let sid = current_user_sid().expect("token SID");
+            assert!(sid.starts_with("S-1-5-"), "{sid}");
+            let sam = current_sam_user().expect("SAM name");
+            assert_eq!(account_sid(&sam).as_deref(), Some(sid.as_str()));
+            assert_eq!(account_sid(r"NO-SUCH-DOMAIN\no-such-user"), None);
+        }
+
+        #[test]
+        #[ignore = "writes a throwaway task to the real Task Scheduler"]
+        fn autostart_task_with_a_broken_logon_trigger_is_registered_again() {
+            let task = TestTask::new("trigger");
+            register_logon_task(&task.0, FAKE_EXE).unwrap();
+            assert!(task.matches(), "a fresh registration is recognized (no rewrite every start)");
+
+            task.edit_trigger(|t| unsafe { t.SetEnabled(VARIANT_FALSE).unwrap() });
+            assert!(!task.matches(), "disabled trigger");
+            register_logon_task(&task.0, FAKE_EXE).unwrap();
+            assert!(task.matches(), "repaired");
+
+            let (_s, folder) = connect_root_folder().unwrap();
+            unsafe {
+                let def = folder
+                    .GetTask(&BSTR::from(task.0.as_str()))
+                    .unwrap()
+                    .Definition()
+                    .unwrap();
+                let logon: ILogonTrigger =
+                    def.Triggers().unwrap().get_Item(1).unwrap().cast().unwrap();
+                logon.SetUserId(&BSTR::from("S-1-5-18")).unwrap();
+                assert!(!starts_at_current_user_logon(&def), "another user's logon");
+                def.Triggers().unwrap().Clear().unwrap();
+                assert!(!starts_at_current_user_logon(&def), "no trigger at all");
+            }
+        }
+
+        #[test]
+        #[ignore = "writes a throwaway task to the real Task Scheduler"]
+        fn autostart_task_deletion_reports_what_really_happened() {
+            let task = TestTask::new("delete");
+            register_logon_task(&task.0, FAKE_EXE).unwrap();
+            assert!(task.exists());
+            delete_logon_task(&task.0).expect("deleted");
+            assert!(!task.exists());
+            delete_logon_task(&task.0).expect("already gone is fine");
+
+            // Any other failure is reported (never provoked here on a task that is not ours).
+            let denied = windows::core::Error::from(E_ACCESSDENIED);
+            assert_eq!(ignore_missing(Err(denied)).unwrap_err().code(), E_ACCESSDENIED);
+        }
     }
 }
 
@@ -323,6 +591,22 @@ mod tests {
         assert_eq!(format_sam_user(None, Some("henri")).as_deref(), Some("henri"));
         assert_eq!(format_sam_user(Some("DOM"), Some("   ")), None);
         assert_eq!(format_sam_user(Some("DOM"), None), None);
+    }
+
+    #[test]
+    fn task_user_is_matched_by_sid_or_account_name() {
+        let sid = "S-1-5-21-1-2-3-1001";
+        let sam = Some(r"DESKTOP-1\henri");
+        let never = |_: &str| -> Option<String> { panic!("no lookup needed") };
+        assert!(same_task_user(sid, sid, sam, never));
+        assert!(same_task_user(r"desktop-1\HENRI", sid, sam, never));
+        // Another SID, or no user at all, is not the current user.
+        assert!(!same_task_user("S-1-5-21-1-2-3-1002", sid, sam, never));
+        assert!(!same_task_user("  ", sid, sam, never));
+        // Bare names are looked up: the same name may exist in another domain.
+        assert!(same_task_user("henri", sid, sam, |_| Some(sid.to_string())));
+        assert!(!same_task_user("henri", sid, sam, |_| Some("S-1-5-21-9-9-9-1001".into())));
+        assert!(!same_task_user("ghost", sid, sam, |_| None));
     }
 
     #[test]

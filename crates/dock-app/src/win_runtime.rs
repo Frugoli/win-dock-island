@@ -40,6 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION, WM_HOTKEY, WM_KEYDOWN,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST,
+    WM_NULL,
     WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_TIMER,
     WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WTS_SESSION_UNLOCK,
@@ -396,20 +397,13 @@ pub fn run(mut controller: DockController, open_settings_immediately: bool) -> R
         crate::embedded::signal_ready();
         tracing::info!("dock-win11 overlay visible (dpi_scale={:.2})", dpi_scale);
 
-        // Sync Windows logon autostart off the critical path so Task Scheduler COM never stalls
-        // startup before the Dock is visible.
-        {
-            let os = controller.os.clone();
-            let autostart = controller.state.config.start_with_windows;
-            let exe_path = controller.exe_path.clone();
-            let _ = std::thread::Builder::new()
-                .name("dock-autostart-sync".into())
-                .spawn(move || {
-                    if let Err(err) = os.set_autostart(autostart, &exe_path) {
-                        tracing::warn!("failed to sync Windows autostart: {err}");
-                    }
-                });
-        }
+        // From here on Task Scheduler (autostart), audio, Wi-Fi and power calls never run on this
+        // thread. The workers wake the loop when they have something to show.
+        controller.start_background_services(std::sync::Arc::new(|| {
+            if let Some(hwnd) = overlay_hwnd() {
+                let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            }
+        }));
 
         // Pull the non-blocking background indicator snapshot shortly after boot without waiting
         // for the 5 s status cadence.
@@ -702,6 +696,7 @@ unsafe fn cleanup_and_exit(hwnd: HWND) {
     if let Some(mut rt) = runtime {
         rt.controller.flush_config_save();
         rt.controller.taskbar_guard.restore_now();
+        rt.controller.finish_background_services(std::time::Duration::from_secs(2));
         // Close the settings window but keep its event loop for a later restart (see
         // PARKED_SETTINGS_HOST); a dead host is simply dropped.
         if let Some(host) = rt.settings_host.take()
@@ -975,14 +970,20 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 unsafe {
                     let _ = KillTimer(Some(hwnd), INITIAL_STATUS_TIMER_ID);
                 }
-                with_rt(|rt| {
+                let again = with_rt(|rt| {
                     if dock_win32::win11::needs_appbar_upgrade() {
                         rt.controller.reapply_after_shell_event();
                     }
-                    if rt.controller.poll_os_state() {
-                        rt.needs_render = true;
-                    }
+                    let (redraw, again) = rt.controller.poll_initial_status(Instant::now());
+                    rt.needs_render |= redraw;
+                    again
                 });
+                // (`None`: the runtime was busy, nothing was checked.)
+                if again.unwrap_or(true) {
+                    unsafe {
+                        let _ = SetTimer(Some(hwnd), INITIAL_STATUS_TIMER_ID, 250, None);
+                    }
+                }
             } else if wparam.0 == UNLOCK_REASSERT_TIMER_ID {
                 dock_win32::appbar::enforce_taskbar_hidden();
                 assert_overlay_topmost(hwnd);

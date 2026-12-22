@@ -3,6 +3,8 @@ pub mod appbar;
 pub mod autostart;
 #[cfg(any(windows, test))]
 pub mod flyouts;
+#[cfg(any(windows, test))]
+mod indicator_snapshot;
 #[cfg(windows)]
 pub mod indicators;
 #[cfg(windows)]
@@ -24,7 +26,8 @@ pub use error::{OsError, OsResult};
 pub use types::{
     AudioOutputDevice, IconCache, NetworkDetails, NetworkStatus, PowerDetails, PowerPlan,
     PowerStatus, RgbaImage, ScreenMetrics, StatusFlyout, StatusFlyoutAnchor, TrayIconInfo,
-    VolumeStatus, WifiNetwork, WindowsShortcut, STANDARD_ICON_CONTENT_FILL, STANDARD_ICON_SIZE,
+    VolumeStatus, WifiListAccess, WifiNetwork, WindowsShortcut, STANDARD_ICON_CONTENT_FILL,
+    STANDARD_ICON_SIZE,
 };
 
 use std::sync::Arc;
